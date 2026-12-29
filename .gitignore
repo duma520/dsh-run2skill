@@ -24,3 +24,6 @@ Thumbs.db
 
 # 本机版本备份（回滚用，不属于发布源码；发布 zip 按规则也不含 version/）
 version/
+
+# 本机运维交接文档：只留在本地，不进公开仓库与发布 zip
+HANDOFF.md

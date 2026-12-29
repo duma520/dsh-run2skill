@@ -137,6 +137,171 @@ export type LearningStatusCall = (
   signal: AbortSignal,
 ) => Promise<unknown>
 
+export type ConsolidationCall = (
+  endpoint: 'consolidation/status' | 'consolidation/start',
+  payload: { readonly apiVersion: 1 },
+  signal: AbortSignal,
+) => Promise<unknown>
+
+const consolidationProgressSchema = z.object({
+  phase: z.enum(['IDLE', 'WAITING_QUIET', 'RUNNING', 'DONE']),
+  total: z.number().int().nonnegative(),
+  completed: z.number().int().nonnegative(),
+  succeeded: z.number().int().nonnegative(),
+  failed: z.number().int().nonnegative(),
+  running: z.number().int().nonnegative(),
+  remaining: z.number().int().nonnegative(),
+  percent: z.number().int().min(0).max(100),
+  quietRemainingMs: z.number().int().nonnegative().optional(),
+  lastError: z.string().optional(),
+  startedAt: z.string().optional(),
+  finishedAt: z.string().optional(),
+}).strict()
+
+const consolidationResultSchema = z.object({
+  ok: z.literal(true),
+  value: consolidationProgressSchema.extend({ apiVersion: z.literal(1) }),
+}).strict()
+
+type ConsolidationProgressView = z.infer<typeof consolidationResultSchema>['value']
+
+function describeConsolidationProgress(value: ConsolidationProgressView): string {
+  if (value.phase === 'IDLE') {
+    return value.remaining > 0
+      ? `有 ${value.remaining} 个批次可以静默重试。点右侧「一键静默整理」：会先等所有会话都静默约 30 分钟再开始，期间在任意会话发消息会重新计时。`
+      : '目前没有需要静默重试的批次。'
+  }
+  if (value.phase === 'WAITING_QUIET') {
+    const minutes = Math.max(1, Math.ceil((value.quietRemainingMs ?? 0) / 60_000))
+    return `等所有会话静默后自动开始：约 ${minutes} 分钟后。期间在任意会话发消息会重新计时。`
+  }
+  if (value.phase === 'RUNNING') {
+    const running = value.running > 0 ? `，进行中 ${value.running}` : ''
+    return `正在静默整理：已完成 ${value.completed} / ${value.total} 批（成功 ${value.succeeded}，失败 ${value.failed}${running}）。`
+  }
+  if (value.total === 0) return '没有需要静默重试的批次。'
+  const base = `本轮结束：成功 ${value.succeeded} 批，失败 ${value.failed} 批。`
+  return value.remaining > 0
+    ? `${base}还有 ${value.remaining} 批未完成，可再点一次「一键静默整理」。`
+    : `${base}待重试批次已全部处理完。`
+}
+
+/**
+ * 一键静默整理：只关心全局队列，与会话/工作区无关。等待静默期间和整理
+ * 过程中每 `pollMs` 刷新一次进度条；空转时降频到 15 秒。
+ */
+export function SilentConsolidationSection(props: {
+  readonly active: boolean
+  readonly call: ConsolidationCall
+  readonly pollMs?: number
+}): ReactElement {
+  const [state, setState] = useState<
+    | { readonly phase: 'LOADING' }
+    | { readonly phase: 'ERROR' }
+    | { readonly phase: 'READY'; readonly value: ConsolidationProgressView }
+  >({ phase: 'LOADING' })
+  const [refreshGeneration, setRefreshGeneration] = useState(0)
+  const [submitting, setSubmitting] = useState(false)
+  const [actionError, setActionError] = useState<string>()
+  const pending = useRef(false)
+  useEffect(() => {
+    if (!props.active) return
+    const abort = new AbortController()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const refresh = async (): Promise<void> => {
+      let delay = 15_000
+      try {
+        const parsed = consolidationResultSchema.safeParse(
+          await props.call('consolidation/status', { apiVersion: 1 }, abort.signal),
+        )
+        if (abort.signal.aborted) return
+        if (parsed.success) {
+          setState({ phase: 'READY', value: parsed.data.value })
+          const live = parsed.data.value.phase === 'WAITING_QUIET' || parsed.data.value.phase === 'RUNNING'
+          delay = live ? (props.pollMs ?? 1_000) : 15_000
+        } else {
+          setState({ phase: 'ERROR' })
+        }
+      } catch {
+        if (abort.signal.aborted) return
+        setState({ phase: 'ERROR' })
+      }
+      timer = setTimeout(() => { void refresh() }, delay)
+    }
+    void refresh()
+    return () => {
+      abort.abort()
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }, [props.active, props.call, props.pollMs, refreshGeneration])
+  const start = () => {
+    if (!props.active || pending.current || submitting) return
+    if (state.phase === 'READY' && (state.value.phase === 'WAITING_QUIET' || state.value.phase === 'RUNNING')) return
+    pending.current = true
+    setSubmitting(true)
+    setActionError(undefined)
+    const abort = new AbortController()
+    void (async () => {
+      try {
+        const parsed = consolidationResultSchema.safeParse(
+          await props.call('consolidation/start', { apiVersion: 1 }, abort.signal),
+        )
+        if (!parsed.success) throw new Error('CONSOLIDATION_START_UNAVAILABLE')
+        setState({ phase: 'READY', value: parsed.data.value })
+        setRefreshGeneration(value => value + 1)
+      } catch {
+        setActionError('没能启动一键静默整理：插件可能刚重启还在恢复，或后端一时没响应。稍后再点一次；一直不行就重启 DSH。')
+      } finally {
+        pending.current = false
+        setSubmitting(false)
+      }
+    })()
+  }
+  const value = state.phase === 'READY' ? state.value : undefined
+  const live = value?.phase === 'WAITING_QUIET' || value?.phase === 'RUNNING'
+  const percent = value?.percent ?? 0
+  const statusText = state.phase === 'LOADING'
+    ? '正在读取静默整理进度…'
+    : state.phase === 'ERROR'
+      ? '这次没读到静默整理进度：可能是插件刚重启、还在恢复历史记录，或后端一时没响应。点右边的刷新按钮重试一次；一直不行就重启 DSH。'
+      : describeConsolidationProgress(value!)
+  const detailText = value?.phase === 'DONE' && value.lastError !== undefined
+    ? `最后一处错误：${value.lastError}。只重试可重试的失败批次；路由不可用的历史批次不参与。`
+    : '只重试可重试的失败批次；路由不可用的历史批次不参与。每批独立提交，中途断开后再点一次会接着处理没完成的。'
+  return createElement('div', { className: css.sectionBody },
+    createElement('div', { className: css.learningStatusRow },
+      createElement('p', {
+        role: state.phase === 'ERROR' ? 'alert' : 'status',
+        'aria-live': 'polite',
+        className: css.status,
+      }, statusText),
+      createElement('div', { className: css.actions },
+        createElement(Button, {
+          variant: 'primary',
+          disabled: !props.active || submitting || value === undefined || live,
+          onClick: start,
+        }, submitting ? '正在启动…' : live ? '整理进行中…' : '一键静默整理'),
+        createElement(Button, {
+          variant: 'outline',
+          'aria-label': '刷新静默整理状态',
+          disabled: !props.active || submitting,
+          onClick: () => { setState({ phase: 'LOADING' }); setRefreshGeneration(v => v + 1) },
+        }, createElement(IconRefreshOutlineMedium)),
+      ),
+    ),
+    createElement('div', {
+      className: css.progressBar,
+      role: 'progressbar',
+      'aria-label': '静默整理进度',
+      'aria-valuemin': 0,
+      'aria-valuemax': 100,
+      'aria-valuenow': percent,
+    }, createElement('div', { className: css.progressFill, style: { width: `${percent}%` } })),
+    createElement('p', { className: css.progressDetail }, detailText),
+    actionError === undefined ? null : createElement('p', { role: 'alert', className: css.status }, actionError),
+  )
+}
+
 const learningStatusResultSchema = z.object({
   ok: z.literal(true),
   value: z.object({
@@ -1494,6 +1659,7 @@ export function Run2skillSettingsPage(props: {
   readonly callActivity: RecentSkillActivityCall
   readonly callRecallTelemetry?: RecallTelemetryCall
   readonly callLearningStatus?: LearningStatusCall
+  readonly callConsolidation?: ConsolidationCall
   readonly callModelCatalog?: ModelCatalogCall
   readonly callDetectionRoutes?: DetectionRoutesCall
   readonly saveDetectionRoutes?: SaveDetectionRoutesCall
@@ -1507,7 +1673,7 @@ export function Run2skillSettingsPage(props: {
     .find(workspace => workspace.sessionIds?.includes(liveSessionId ?? ''))?.workspaceId)
   const workspaceId = props.useSessions === undefined ? props.workspaceId : liveWorkspaceId
   const sessionId = props.useSessions === undefined ? props.sessionId : liveSessionId
-  const [open, setOpen] = useState(() => new Set(['status', 'attention']))
+  const [open, setOpen] = useState(() => new Set(['status', 'consolidation', 'attention']))
   const hostTab = useHostTabVisibility()
   const [attention, setAttention] = useState<AttentionProjection>()
   const [attentionRefresh, setAttentionRefresh] = useState(0)
@@ -1588,6 +1754,12 @@ export function Run2skillSettingsPage(props: {
         scopeGeneration,
         active: hostTab.visible && open.has('status') && !purgeDataChanging,
         call: props.callLearningStatus,
+      })),
+    props.callConsolidation === undefined ? null : disclosure('consolidation', '一键静默整理', createElement(IconRefreshOutlineMedium),
+      createElement(SilentConsolidationSection, {
+        key: JSON.stringify([purgeState.hostDataEpoch]),
+        active: hostTab.visible && open.has('consolidation') && !purgeDataChanging,
+        call: props.callConsolidation,
       })),
     disclosure('attention', '需要处理', createElement(IconWarningOutlineMedium),
       createElement('div', { className: css.sectionBody },
@@ -1748,6 +1920,7 @@ export async function applyRun2skillClient(context: Run2skillClientContext): Pro
     signal: AbortSignal,
   ) => await mounted.call('detection-routes/set', payload, signal)
   const callLearningStatus: LearningStatusCall = mounted.call
+  const callConsolidation: ConsolidationCall = mounted.call
   const callPurge: PurgeCall = mounted.call
   const purgeController = new PurgeSettingsController(callPurge, () => (
     workspaceFor(context, currentSessionId(context))
@@ -1781,6 +1954,7 @@ export async function applyRun2skillClient(context: Run2skillClientContext): Pro
       callDetectionRoutes,
       saveDetectionRoutes,
       callLearningStatus,
+      callConsolidation,
     }
   }
 

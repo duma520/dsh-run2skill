@@ -398,6 +398,48 @@ describe('v2 SessionBatch coordinator', () => {
     expect([...domain.sessionBatches.values()][0]?.batchManifestBaseline.complete).toBe(false)
   })
 
+  it('refuses to capture when the cursor has already moved past the window start', async () => {
+    // The pre-step gate fires before a Turn, but the previous Turn's observation is
+    // normally already durable by then, so `observedThroughTurnEndSeq` sits ahead of
+    // `detectedThroughTurnEndSeq` until detection freezes that Turn into a batch.
+    // A capture taken now describes a moment *after* the Turn the batch will start
+    // with. Storing it produced a baseline record that every later freeze in the
+    // window reused as "incomplete", so the batch was born without a baseline and
+    // the gate never tried again.
+    const domain = createMemoryRun2skillV2Domain()
+    let captures = 0
+    const coordinator = new SessionBatchCoordinator(domain, coordinatorOptions({
+      captureBaseline: async () => {
+        captures += 1
+        return { ...context().batchManifestBaseline }
+      },
+    }))
+    await coordinator.recordObservation(observation({ seq: 1, observedAt: 1 }))
+    const lifecycleKey = createMinimalV2Fixtures().turnObservation.sessionLifecycleKey
+    // Reproduce the state the gate actually meets: the cursor has no baseline (a
+    // committed batch clears it) and the observation of the previous Turn is
+    // already durable, so `observedThroughTurnEndSeq` sits ahead of the window
+    // start until detection freezes that Turn.
+    const stored = domain.global.get()
+    const cursor = stored.sessions[lifecycleKey]
+    if (cursor === undefined) throw new Error('fixture did not create a cursor')
+    expect(cursor.observedThroughTurnEndSeq).not.toBe(cursor.detectedThroughTurnEndSeq)
+    const { batchManifestBaseline: _cleared, ...cursorWithoutBaseline } = cursor
+    await domain.global.set({
+      ...stored,
+      sessions: { ...stored.sessions, [lifecycleKey]: cursorWithoutBaseline },
+    })
+    const capturesBefore = captures
+    await expect(
+      coordinator.prepareSessionWindow(createMinimalV2Fixtures().turnObservation.sessionLifecycleKey),
+    ).resolves.toBe(false)
+    // No capture at all: the honest answer is "retry later", not "record a
+    // baseline taken at the wrong moment".
+    expect(captures).toBe(capturesBefore)
+    const after = domain.global.get().sessions[createMinimalV2Fixtures().turnObservation.sessionLifecycleKey]
+    expect(after?.batchManifestBaseline).toBeUndefined()
+  })
+
   it('commits route-unavailable attention without blocking later observations', async () => {
     const domain = createMemoryRun2skillV2Domain()
     const blocked: DshLlmPort = {
@@ -469,6 +511,61 @@ describe('v2 SessionBatch coordinator', () => {
     })
     expect(await recovered.prepareSessionWindow(lifecycleKey)).toBe(false)
     expect(domain.global.get().sessions[lifecycleKey]?.batchManifestBaseline?.complete).toBe(false)
+  })
+
+  it('retries a failed pre-turn baseline instead of reusing the failure forever', async () => {
+    const domain = createMemoryRun2skillV2Domain()
+    let attempts = 0
+    const coordinator = new SessionBatchCoordinator(domain, coordinatorOptions({
+      captureBaseline: async () => {
+        attempts += 1
+        // The first capture stands in for the dangling-link throw this plugin
+        // shipped for months: one transient failure used to be permanent,
+        // because the cursor kept the incomplete record and the window start
+        // never moved back to it.
+        if (attempts === 1) throw new Error('baseline capture exploded')
+        return context().batchManifestBaseline
+      },
+    }))
+    const lifecycleKey = createMinimalV2Fixtures().turnObservation.sessionLifecycleKey
+
+    await expect(coordinator.prepareSessionWindow(lifecycleKey)).resolves.toBe(true)
+    expect(domain.global.get().sessions[lifecycleKey]?.batchManifestBaseline).toMatchObject({
+      afterTurnEndSeq: 0,
+      complete: false,
+    })
+
+    await expect(coordinator.prepareSessionWindow(lifecycleKey)).resolves.toBe(true)
+    expect(domain.global.get().sessions[lifecycleKey]?.batchManifestBaseline).toMatchObject({
+      afterTurnEndSeq: 0,
+      complete: true,
+    })
+    expect(attempts).toBe(2)
+
+    // A complete baseline is durable: it must not be recaptured on every turn.
+    await expect(coordinator.prepareSessionWindow(lifecycleKey)).resolves.toBe(false)
+    expect(attempts).toBe(2)
+  })
+
+  it('does not recapture a stale baseline past the pre-turn boundary where it could not be improved', async () => {
+    const domain = createMemoryRun2skillV2Domain()
+    let attempts = 0
+    const coordinator = new SessionBatchCoordinator(domain, coordinatorOptions({
+      captureBaseline: async () => {
+        attempts += 1
+        throw new Error('baseline capture exploded')
+      },
+    }))
+    const lifecycleKey = createMinimalV2Fixtures().turnObservation.sessionLifecycleKey
+    await coordinator.recordObservation(observation({ seq: 1, observedAt: 1 }))
+    const observedThrough = domain.global.get().sessions[lifecycleKey]?.observedThroughTurnEndSeq
+    expect(observedThrough).toBe(1)
+
+    // observedThroughTurnEndSeq is already past the window start, so a fresh
+    // capture could never honestly describe the state before this Turn. The
+    // existing record is kept as-is and no scan is attempted.
+    await expect(coordinator.prepareSessionWindow(lifecycleKey)).resolves.toBe(false)
+    expect(attempts).toBe(1)
   })
 
   it('recovers the session log receipt from an observation-only crash window', async () => {

@@ -106,12 +106,20 @@ export class DshV2RouteSnapshotAdapter {
       : undefined
 
     if (observedRoute !== undefined) {
-      return await this.#snapshot(observedRoute, V2_ROUTE_BUDGET_POLICY_VERSION)
+      if (this.#providerAvailable(observedRoute.provider)) {
+        return await this.#snapshot(observedRoute, V2_ROUTE_BUDGET_POLICY_VERSION)
+      }
+      // The Turn ran on a provider this installation no longer registers (for
+      // example a profile that switched model adapters). Its model metadata
+      // may still resolve, so capacity checks alone would freeze a route that
+      // has no adapter and every detection call would end MODEL_STREAM_FAILED.
+      // Fall through to the configured routes instead.
     }
-    // No observable route: this is the normal state for Turns whose request
-    // header was never logged, not a corrupt session. Try the configured
-    // routes before declaring the batch unrunnable.
+    // No usable observed route: this is the normal state for Turns whose
+    // request header was never logged, not a corrupt session. Try the
+    // configured routes before declaring the batch unrunnable.
     for (const candidate of this.#fallbackRoutes()) {
+      if (!this.#providerAvailable(candidate.provider)) continue
       const configured = { provider: candidate.provider, model: candidate.model }
       // A configured route that cannot be resolved is skipped rather than
       // fatal: the next candidate is a complete alternative, and the caller
@@ -123,6 +131,20 @@ export class DshV2RouteSnapshotAdapter {
       if (snapshot !== undefined) return snapshot
     }
     throw new DshV2RouteSnapshotError('ROUTE_OBSERVATION_UNAVAILABLE')
+  }
+
+  /**
+   * Loose probe only: an installation whose provider registry cannot even be
+   * listed keeps the historical behaviour (assume usable) instead of turning
+   * every route into ROUTE_UNAVAILABLE.
+   */
+  #providerAvailable(provider: string): boolean {
+    if (this.llm.listProviders === undefined) return true
+    try {
+      return this.llm.listProviders().some(item => item.id === provider)
+    } catch {
+      return true
+    }
   }
 
   /** Resolve one candidate, letting capacity failures escape as their own codes. */

@@ -336,8 +336,13 @@ describe('v2 Host pipeline assembly', () => {
         expect(projectV2LearningStatus(domain, lifecycleKey())).toMatchObject({ state: 'EMPTY' })
       } else {
         const oldIntent = intents.find(intent => intent.batchId === batches[0]!.batchId)
+        // The Session kept talking past this batch, but a frozen batch's Turns are
+        // immutable: the growth is a fact the batch never saw, not a refutation of
+        // what it did see. So the readiness it earned is released, and it is the
+        // ownership stage (stubbed to UNAVAILABLE here) that decides next - not a
+        // synthetic SESSION_TAIL_ADVANCED dismissal.
         expect(oldIntent).toMatchObject({
-          status: 'NEEDS_ATTENTION',
+          status: 'NEEDS_CONFIRMATION',
           evidenceRefs: [{ turnEndSeq: 4 }],
           quiescence: {
             state: 'SATISFIED',
@@ -345,12 +350,12 @@ describe('v2 Host pipeline assembly', () => {
             observedThroughTurnEndSeq: 14,
             detectedThroughTurnEndSeq: 14,
           },
-          coverage: { state: 'NEEDS_ATTENTION', reasonCode: 'SESSION_TAIL_ADVANCED' },
+          coverage: { state: 'NOT_STARTED' },
         })
-        expect(actions.find(action => action.reasonCode === 'SESSION_TAIL_ADVANCED')).toMatchObject({
-          kind: 'DISMISS_LEARNING',
-          availableActions: ['DISMISS'],
-        })
+        expect(actions.find(action => action.reasonCode === 'SESSION_TAIL_ADVANCED')).toBeUndefined()
+        // Project-level status folds NEEDS_CONFIRMATION into NEEDS_ATTENTION (see
+        // statusForIntents), so the surface wording stays the same even though the
+        // Intent is now waiting on ownership instead of a synthetic dismissal.
         expect(projectV2LearningStatus(domain, lifecycleKey())).toMatchObject({ state: 'NEEDS_ATTENTION' })
         if (laterResult === 'READY') {
           expect(intents.find(intent => intent.batchId === batches[1]!.batchId)).toMatchObject({

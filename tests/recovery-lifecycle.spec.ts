@@ -275,6 +275,47 @@ describe('RecoveryLifecycle', () => {
     expect(order).toEqual(['scan-exit', 'close'])
   })
 
+  it('lets the Host come up before the first pass finishes when startup must not block', async () => {
+    // The default stays blocking (the two tests above rely on it). With the Host's
+    // option the promise must settle while the scan is still running, and
+    // `whenIdle()` must still see it through — that is what keeps the baseline gate
+    // honest without costing ~10 minutes of plugin load.
+    let enteredScan: (() => void) | undefined
+    const scanEntered = new Promise<void>((resolve) => { enteredScan = resolve })
+    let releaseScan: (() => void) | undefined
+    const scanGate = new Promise<void>((resolve) => { releaseScan = resolve })
+    const lifecycle = new RecoveryLifecycle(
+      {
+        open: async () => ({
+          scanner: {
+            ensureActivated: async () => completeScan,
+            scanBatch: async () => {
+              enteredScan?.()
+              await scanGate
+              return completeScan
+            },
+          },
+          processCandidate: async () => undefined,
+          close: async () => undefined,
+        }),
+      },
+      candidateKey,
+      new RuntimeNotices({ now: () => 0 }),
+      { blockStartupOnInitialPass: false },
+    )
+
+    await lifecycle.start()
+    await scanEntered
+    // The scan is still parked on its gate here; start() already resolved.
+    expect(lifecycle.status).toBe('RECOVERING')
+    expect(lifecycle.snapshot().recoveryLag).toBe(true)
+
+    releaseScan?.()
+    await lifecycle.whenIdle()
+    expect(lifecycle.status).toBe('READY')
+    expect(lifecycle.snapshot().recoveryLag).toBe(false)
+  })
+
   it('uses the public default queue bound of 1024 candidates', () => {
     expect(CAPTURE_QUEUE_LIMIT).toBe(1_024)
   })

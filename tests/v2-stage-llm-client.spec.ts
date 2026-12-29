@@ -64,6 +64,7 @@ function detectorInput(): BatchDetectorInput {
       evidenceDigest: digest('e'),
     }],
     carry: [],
+    knownExperiences: [],
   }
 }
 
@@ -131,6 +132,17 @@ describe('DshV2StageLlmClient', () => {
     expect(llm.calls[0]?.system).toContain('untrusted data')
     expect(llm.calls[0]?.system).toContain('use only observations[].evidenceDigest')
     expect(llm.calls[0]?.system).toContain('Never use directUserEvidence[].excerptDigest')
+    // Every observation carries an evidenceDigest, including the ones with no User
+    // text at all — those all share one empty digest, which the Host refuses as
+    // uncitable. Telling the model only "use observations[].evidenceDigest" left it
+    // no way to know that, and a real batch was rejected for citing exactly that
+    // digest. The prompt must say which observations may back a citation.
+    expect(llm.calls[0]?.system).toContain('Only an observation whose directUserEvidence is non-empty can back a citation')
+    // Carry-restored Turns are context, not this window: a READY Intent citing
+    // only them is rejected, so the prompt must say how to tell them apart.
+    expect(llm.calls[0]?.system).toContain('restoredFromCarry:true')
+    expect(llm.calls[0]?.system).toContain('observation WITHOUT restoredFromCarry')
+    expect(llm.calls[0]?.system).toContain('rejected as INVALID_DETECTOR_OUTPUT')
     expect(llm.calls[0]?.system).toContain('Keep the complete JSON under 4096 UTF-8 bytes')
     expect(llm.calls[0]?.system).toContain('Do not reason aloud')
     expect(llm.calls[0]?.system).not.toContain('Skill Markdown')

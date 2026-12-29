@@ -9,8 +9,12 @@ import {
 import type { DshSessionEvent, DshSessionHeader } from '../adapters/dsh-session/types.js'
 import type { Run2skillV2Domain } from '../adapters/dsh-storage/v2-types.js'
 import { SessionBatchCoordinator, SessionBatchScheduler } from '../application/batch/index.js'
+import {
+  SilentConsolidationService,
+  type SilentConsolidationProgress,
+} from '../application/consolidation/silent-consolidation.js'
 import { CompleteCoverageWorker } from '../application/coverage-analysis/index.js'
-import { BatchDetectorWorker } from '../application/detection/index.js'
+import { BatchDetectorWorker, type DetectorCommitFailure, type InvalidDetectorOutputDiagnosis } from '../application/detection/index.js'
 import { GenerationWorker, type GenerationCatalogPort } from '../application/generation/index.js'
 import { AgentFirstOwnershipCoordinator, type OwnershipObservationPort } from '../application/ownership/index.js'
 import { Run2skillV2PipelineRuntime } from '../application/pipeline/index.js'
@@ -43,6 +47,14 @@ export interface DshV2PipelineRuntimeOptions {
   readonly catalog: DshV2PipelineCatalogPorts
   readonly permitBatchDetection?: (batch: SessionBatchV2) => boolean
   readonly onError?: (error: unknown) => void
+  /**
+   * Diagnostics for detector answers rejected as INVALID_DETECTOR_OUTPUT. The
+   * stored batch keeps only a digest of the rejected answer, so without this a
+   * wrong-shaped answer and a wrong evidence citation are indistinguishable
+   * afterwards. Observation only: it never changes the batch outcome.
+   */
+  readonly onInvalidDetectorOutput?: (diagnosis: InvalidDetectorOutputDiagnosis) => void
+  readonly onDetectorCommitFailure?: (diagnosis: DetectorCommitFailure) => void
   readonly now?: () => number
   /** @internal Deterministic clock adapter for Host assembly tests. */
   readonly internalTimer?: {
@@ -58,6 +70,7 @@ export interface DshV2PipelineRuntimeOptions {
  */
 export class DshV2PipelineRuntime {
   readonly #runtime: Run2skillV2PipelineRuntime
+  readonly silentConsolidation: SilentConsolidationService
 
   constructor(
     domain: Run2skillV2Domain,
@@ -107,6 +120,12 @@ export class DshV2PipelineRuntime {
       ...(options.permitBatchDetection === undefined
         ? {}
         : { permitBatch: options.permitBatchDetection }),
+      ...(options.onInvalidDetectorOutput === undefined
+        ? {}
+        : { onInvalidOutput: options.onInvalidDetectorOutput }),
+      ...(options.onDetectorCommitFailure === undefined
+        ? {}
+        : { onCommitFailed: options.onDetectorCommitFailure }),
       ...(options.now === undefined ? {} : { now: options.now }),
     })
     const ownership = new AgentFirstOwnershipCoordinator(domain, {
@@ -145,12 +164,23 @@ export class DshV2PipelineRuntime {
       }),
       abortActive: () => { stageClient.dispose(); retrieval?.dispose() },
     })
+    this.silentConsolidation = new SilentConsolidationService({
+      domain,
+      coordinator,
+      wake: () => { this.#runtime.wake() },
+      ...(options.now === undefined ? {} : { now: options.now }),
+      ...(options.internalTimer === undefined ? {} : {
+        sleep: (ms: number) => new Promise<void>(resolve => {
+          options.internalTimer!.set(() => { resolve() }, ms)
+        }),
+      }),
+    })
     wakePipeline = () => { this.#runtime.wake() }
   }
 
   start(): Promise<void> { return this.#runtime.start() }
 
-  prepareSessionWindow(sessionLifecycleKey: string): Promise<void> {
+  prepareSessionWindow(sessionLifecycleKey: string): Promise<boolean> {
     return this.#runtime.prepareSessionWindow(sessionLifecycleKey)
   }
 
@@ -184,7 +214,21 @@ export class DshV2PipelineRuntime {
 
   wake(): void { this.#runtime.wake() }
   settle(): Promise<void> { return this.#runtime.settle() }
-  dispose(): Promise<void> { return this.#runtime.dispose() }
+  consolidationStatus(): SilentConsolidationProgress {
+    return this.silentConsolidation.progress()
+  }
+  startSilentConsolidation(): SilentConsolidationProgress {
+    return this.silentConsolidation.start()
+  }
+  async dispose(): Promise<void> {
+    // Start the runtime disposal synchronously: callers (and the host's
+    // disposal fence) rely on the active model stream being aborted before
+    // dispose() yields. The consolidation service is then stopped and both
+    // settlements awaited.
+    const runtimeDisposal = this.#runtime.dispose()
+    await this.silentConsolidation.dispose()
+    await runtimeDisposal
+  }
 }
 
 export function createDshV2PipelineRuntime(

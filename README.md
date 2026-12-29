@@ -5,12 +5,12 @@
 <p align="center"><strong>把对话经验，变成下次可用的 Skill。</strong></p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.9.0-247C78" alt="版本 1.9.0" />
+  <img src="https://img.shields.io/badge/version-1.40.6-247C78" alt="版本 1.40.6" />
   <img src="https://img.shields.io/badge/DSH-%3E%3D0.2.2--rc.1-153B3C" alt="支持 DSH 0.2.2-rc.1 及以上的任意版本（含 alpha/rc 预发布）" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-EAB45C" alt="MIT 许可证" /></a>
 </p>
 
-> **这是 duma520 维护的分叉版本（`@duma520/dsh-run2skill` v1.9.0）**
+> **这是 duma520 维护的分叉版本（`@duma520/dsh-run2skill` v1.40.6）**
 >
 > 上游为 [qkycir-123/dsh-run2skill](https://github.com/qkycir-123/dsh-run2skill) v1.0.0。
 >
@@ -33,6 +33,18 @@
 > 1.8.0 修「语义检测 未完成」的两个真实根因。① **工具调得多 ≠ 观测残缺**：一整轮调了 500 多次工具时，旧逻辑把整条观测判成「不完整」，连带把已经提取好的用户原话丢弃成空数组；证据一空，模型无论答什么都绑不上，一律判成「模型输出非法」。现在工具摘要超上限只截断（保留最早 32 条），不再让整条观测作废。② **没什么可学的不该报成出错**：当一批里的用户消息全是截图、没有任何可引用的原话时，模型答什么都会失败，旧逻辑却把它记成「需要处理」要求用户看——用户根本无从下手。现在这类批次直接记为「这次没有可整理的内容」并跳过。
 > 1.8.1 面板「看不全」的真正根因：**Grid 把每一行压扁了**。前两次（1.7.0 / 1.7.1）都在调页面自己的 `height` / `max-height` / `overflow`，方向全错——现场现象是页面根本不溢出（`scrollHeight === clientHeight`），所以没有滚动条。真正的成因是：`.page` 是 `display:grid` 且高度确定，而每个 `.section` 都带 `overflow:hidden`；按 CSS 规范，**子项 overflow 不是 visible 时，它的自动最小尺寸由 `min-content` 变成 `0`**，于是 grid 为了把 7 行塞进容器高度就把每行等比例压扁，区块再用自己的 `overflow:hidden` 把内容裁掉。这也解释了为什么手机、平板、桌面全都一样——跟容器多高无关。修法只有两行：`grid-auto-rows:max-content` + `align-content:start`。已用真实 Chrome 复现并验证：修前每块只剩 65px（正文需要 117px）、页面不可滚；修后每块 122–195px、页面可滚。
 > 1.9.0 修「整条学习链路一条 Skill 都产不出来」的根因。此前你把功能做完一遍却什么都没生成——不是算法不灵，是**整个插件根本没启动过**。根因是三层的同一处：①插件用 `sha256` 把 DSH 自己的 standard preset 组合写死成白名单，DSH 一升级摘要就对不上，`captureRootConfiguration` 就抛 `V2_ROOT_CONFIGURATION_UNAVAILABLE`，该 Agent 永久不进作用域（本机日志里这条错误 4667 次，仍在每秒增长）；②这个失败被 catch 吞成一条笼统的 `AGENT_SCOPE_UNAVAILABLE`（8101 条），把真正的根因埋掉了；③解析 preset 自带 skills 目录时依赖 asar 内的模块布局，解析失败直接判死，而 `supportedConfiguration` 又要求「目录解析不到时 `customSkillDirs` 必须为空」，偏偏官方 preset 声明了 1 个——两头堵死。现在改为**摘要优先、结构兜底**：摘要对不上时按「preset 是 standard 且组合里仍有 `dsh-skill-filesystem`」认，再往下仍要过活 fiber 配置与 `supportedConfiguration` 两层校验，真正陌生的组合照样拒绝；失败原因也单独记一条同名健康码，不再混进笼统状态。
+> 1.9.1 修的是 1.9.0 没真正生效这件事。1.9.0 的「结构兜底」递归只走 `insert`，而官方 preset 里 `dsh-skill-filesystem` 位于 `insert[0].config.plugins[]`——三层深，所以兜底每次都返回 `false`，等于从来没有兜底。这是用本机 app.asar 里的真实 `standard.patch.yml` 跑探针抓到的：修前判定 `false`，修后同一份文件判定 `true`。
+> 1.10.1 让「baseline 到底卡在哪」变得可见。此前 `capture()` 的六条失败路径（拿不到会话、context 文件系统解析不出、目录清单返回 undefined、两次扫描不相等、目录清单不完整、digest 非法）全部返回同一个 `complete: false` 记录，`catch` 还会把异常吞掉——所以库里 508 条批次清一色失败，却一个字都说不出为什么。现在每条分支上报一个固定 slug（`BASELINE_SESSION_UNAVAILABLE` / `BASELINE_ROOT_MANIFEST_UNSTABLE` / `BASELINE_RUNTIME_INCOMPLETE` 等），经 health notice 落进插件日志。**这只是加观测，一条判定都没放宽**：baseline 的严格性护着「这条 Skill 到底是不是我写的」，先看清卡在哪，再决定该松哪一条。
+> 1.10.0 让「整理经验」不再只看当轮这一小段对话。此前一条经验只能由**单个会话**的 5 个轮次归纳——同一件事被拆在两个会话里（各 2~3 轮）就永远凑不满、也永远没人把它们连起来；跨项目重复出现的通用做法更是完全看不见。现在检测阶段会先拿到一份**上文**：这个项目自己已经学过的经验，以及**被两个及以上互不相关的项目各自独立学过**的模式（`projectCount` 标明几个项目）。它只是上文、不是证据——模型可以用它避免重复学、把 `applicabilitySummary` 与 `keySteps` 写成带整个项目视野的版本，但引用仍然只能来自本批冻结的观测，`evidenceDigests` 一个都不能取自上文。跨项目升格的门槛是「≥2 个不同工作区」，同一项目里重复多次只算一个（那是习惯，不是独立验证）；条目上限 12 条、摘要截 300 字、步骤 6 条，输入预算紧张时这一块是**第一个被丢弃**的，因为它影响的是措辞而不是结论。
+> 1.11.0 修「一次抓取失败就永久失败」。1.10.1 让 baseline 的失败可见之后，日志指出本机命中 `BASELINE_THREW`——`%USERPROFILE%\.agents\skills\ego-browser` 是个**悬空链接**（junction 指向已被删除的目录），而 context 扫描路径遇到符号链接直接抛错，磁盘扫描路径却会跟随、目标不存在就静默跳过。两条路径对同一棵树给出不同结论，于是整次抓取失败。现在改为「跟随链接、悬空跳过」，越界仍照旧失败（`readStableContextFile` 的 `containWithin` 会拦）。
+>
+> 更关键的是第二个 bug：`prepareSessionWindow` 只比对窗口起点、不看 `complete`，所以**一次失败会被永久复用**——窗口起点不动，就再也不抓了。现在只复用「完整的 baseline」，或者「已经越过 pre-turn 边界、重抓也无意义」的那份；边界处会重试。顺带把 `agent/pre-step` 里那段「runtime 为 undefined 就静默什么都不做」改成写日志说明原因（`NO_RUNTIME` / `CAPTURE_NOT_CAUGHT_UP`，后者附带 `status`、`recoveryLag`、`catchupNeeded`、`queueDepth` 四个字段），`catch` 不再吞掉异常原文。
+>
+> 1.12.0 让「语义检测 未完成」这个错误码变成可诊断的。历史上有 33 个批次被记为 `INVALID_DETECTOR_OUTPUT`，但库里只留了模型回答的摘要，所以「模型答的形状不对」和「模型引用了不许引用的证据」事后完全分不开——这也是这个错误码反复出现却一直没被真正修掉的原因。现在两条分支分别留痕：形状分支记 Zod 的出错路径，证据分支记被拒的具体摘要，并附 400 字以内、去掉换行的模型原文摘录，写进插件日志 `plugin.detector_invalid_output`。
+>
+> 1.13.0 让「会话进不了作用域」这个更早的卡点变得可见。1.9.x 修好 preset 摘要失配之后，本机仍每 30~60 秒刷一次 `V2_SESSION_PRESET_GENERATION_UNAVAILABLE`（一小时 60 次），而它和 baseline 是同一类病：`acquireStockColdPreset` 的四条失败路径（preset 不是 standard、取不到生成、挂载不满足、配置解析不出）全部 `return undefined`，`currentStockPresetMount` 里「标准挂载不是恰好一个」还把「零个」和「多个」合并成同一个结果，`catch` 连 preset 注册表抛的是 `not-found` 还是 `invalid` 都吞掉——所以「挂载被人占着」和「preset 本身坏了」看起来完全一样。现在每条路径上报一个固定 slug（`PRESET_NOT_STANDARD` / `PRESET_SCOPE_UNAVAILABLE` / `PRESET_MOUNT_NOT_LIVE` / `PRESET_MOUNT_AMBIGUOUS` / `PRESET_MOUNT_STALE` / `PRESET_CONFIGURATION_UNRESOLVED`），经插件日志 `plugin.preset_failure` 落盘；判定一条都没放宽。
+>
+> 1.14.0 真正修掉「会话进不了作用域」。1.13.0 让这个错误变得可诊断之后，日志立刻给出答案：`PRESET_MOUNT_AMBIGUOUS`——「当前存活的 standard 挂载不止一个」。根因是冷路径在**整个 Host 范围内数有几个 standard 挂载**，而不是认「我这次租到的那个」。cordis 的预设 generation 是**延迟退役**的：只要还有一个老会话握着旧 generation，它就一直存活。于是只要本机任意一个老会话没关，**每开一个新会话就必然失败一次**，30~60 秒一次、永不停。热路径（`standingMountFor`）一直是按父作用域 key 认的，冷路径才是那个例外。现在改成「只认我租到的这个 key」；两个挂载抢同一个 key 仍判歧义（那是真损坏），一个都没有仍判失效，判定没有放宽。
 >
 
 > - 上游 1.0.0 在 DSH 0.2.3-alpha.2 上会被插件门禁拦下，报「与 DSH 0.2.3-alpha.2 不兼容（要求 … 0.2.2-rc.1 \|\| 0.2.2-rc.3）」。
@@ -101,7 +113,7 @@ Run2Skill 把你在 DeepSeek Harness（DSH）里教给 Agent 的纠正、约束�
 5. **改 `cordis.patch.yml`**：找到 `- id: run2skill` 那一行，把 `name` 改成 `"@duma520/dsh-run2skill"`（**必须带引号**，YAML 里以 `@` 开头的裸标量是非法的）。`config.automaticLearning` 保留原值。
 6. **彻底退出并重启 DSH 桌面应用**。前端与 bundle 清单只在启动时装配一次，热刷新不生效。
 
-重启后验证：左侧栏 **插件** 里出现 `dsh-run2skill` 卡片，版本 `1.9.0`，`未运行` 的红字不兼容提示消失。
+重启后验证：左侧栏 **插件** 里出现 `dsh-run2skill` 卡片，版本 `1.40.6`，`未运行` 的红字不兼容提示消失。
 
 ### 为什么不能用 `dsh plugin` 命令行
 
@@ -345,6 +357,22 @@ Web 用户将 `desktop` 换成 `web`。卸载后已保存的 Skill 和插件数�
 | 1.8.0 | 2026-11-28 | 修「语义检测 未完成」的两个真实根因。①**工具调得多 ≠ 观测残缺**：一整轮调了 500 多次工具时，旧逻辑把整条观测判成「不完整」，连带把已经提取好的用户原话丢弃成空数组，于是模型无论答什么都绑不上证据、一律判成「模型输出非法」。现在工具摘要超上限只截断（保留最早 32 条），不再让整条观测作废。②**没什么可学的不该报成出错**：当一批里的用户消息全是截图、没有任何可引用的原话时，模型答什么都会失败，旧逻辑把它记成「需要处理」要求用户看——但用户根本无从下手。现在这种批次直接记为「这次没有可整理的内容」并跳过，不再弹「需要处理」 |
 | 1.8.1 | 2026-11-28 | 面板「看不全」的真正根因：**Grid 把每一行压扁了**。`.page` 是 `display:grid` 且高度确定，每个 `.section` 又带 `overflow:hidden`——按 CSS 规范，子项 overflow 不是 `visible` 时自动最小尺寸由 `min-content` 变成 `0`，于是 grid 把 7 行等比例压扁以塞进容器，每个区块再用自己的 `overflow:hidden` 裁掉内容。前两次（1.7.0 / 1.7.1）调 `height` / `max-height` 方向都错了，因为页面根本不溢出。修法两行：`grid-auto-rows:max-content` + `align-content:start` |
 | 1.9.0 | 2026-11-29 | 修「整条学习链路一条 Skill 都产不出来」的根因。此前功能从未真正跑通一次（`proposal_lineages` 恒为 0）：插件用 `sha256` 把 DSH 自己的 standard preset 组合写死成白名单，DSH 升级到 0.2.3-alpha.2 后摘要对不上，`captureRootConfiguration` 抛 `V2_ROOT_CONFIGURATION_UNAVAILABLE`，该 Agent 永久不进作用域（本机日志 4667 次）；该失败又被 catch 吞成一条笼统的 `AGENT_SCOPE_UNAVAILABLE`（8101 条），把根因埋掉。另有第三处：解析 preset 自带 skills 目录依赖 asar 内模块布局，解析失败直接判死，而 `supportedConfiguration` 要求「解析不到时 `customSkillDirs` 必须为空」，官方 preset 却声明了 1 个。改为摘要优先、结构兜底（preset 是 `standard` 且组合里仍有 `dsh-skill-filesystem`），下游活 fiber 配置与 `supportedConfiguration` 两层校验仍全部保留 |
+| 1.9.1 | 2026-11-29 | 修 1.9.0 的兜底其实没生效。1.9.0 加了「摘要对不上时按结构认」的兜底，但那段递归只沿 `insert` 往下走；官方 `standard.patch.yml` 的 `dsh-skill-filesystem` 在 `insert[0].config.plugins[]`，三层深，兜底每次都返回 `false`，于是 baseline 仍然恒为 `complete: false`，整条链路照旧一条 Skill 产不出来。现在递归同时走 `insert` 与 `config.plugins`，深度上限 4→8。发现方式是拿 app.asar 里的真实 preset 跑探针（修前 `false`、修后 `true`），不是读代码推断 |
+| 1.10.0 | 2026-11-29 | 整理经验时带上**跨会话上文**。此前一条经验只能由单个会话的 5 个轮次归纳，同一件事拆在两个会话里就永远凑不满、也没人把它们连起来，跨项目重复的做法更看不见。现在检测阶段先拿到「这个项目已经学过什么 + 被两个及以上互不相关项目各自独立学过的模式」，作为上文（不是证据）喂给模型，让单条经验的摘要与步骤自带整个项目的视野。跨项目只升格「≥2 个不同工作区」的模式，同一项目重复多次只算一个；上限 12 条、摘要 300 字、步骤 6 条，输入预算紧张时这一块第一个被丢弃 |
+| 1.10.1 | 2026-11-29 | 让 baseline 抓取的失败原因可观测。六条失败路径原本返回完全相同的 `complete: false`，`catch` 还吞掉异常，导致库里 508 条批次齐刷刷失败却查不出原因。现在每条分支上报固定 slug（`BASELINE_SESSION_UNAVAILABLE` / `BASELINE_ROOT_MANIFEST_UNSTABLE` / `BASELINE_RUNTIME_INCOMPLETE` 等）并经 health notice 写进插件日志；判定标准一条都没放宽 |
+| 1.11.0 | 2026-11-29 | 修「一次抓取失败就永久失败」。①`%USERPROFILE%\.agents\skills\ego-browser` 是**悬空链接**（junction 指向已删除的目录），context 扫描路径遇到符号链接直接抛错、磁盘扫描路径却会跟随并静默跳过——同一棵树两条结论，整次抓取失败（日志命中 `BASELINE_THREW`）。现在改为「跟随链接、悬空跳过」，越界仍照旧失败。②更关键：`prepareSessionWindow` 只比对窗口起点、不看 `complete`，**一次失败会被永久复用**，窗口起点不动就再也不抓。现在只复用完整 baseline，或已越过 pre-turn 边界、重抓也无意义的那份；边界处会重试。③`agent/pre-step` 里「runtime 为 undefined 就静默什么都不做」改为写日志说明原因，`catch` 不再吞掉异常原文 |
+| 1.12.0 | 2026-11-29 | 让「语义检测 未完成」这个错误码变成可诊断的。历史上有 33 个批次被记为 `INVALID_DETECTOR_OUTPUT`，但库里只留了模型回答的摘要，「形状不对」和「引用了不许引用的证据」事后完全分不开——这就是它反复出现却没被真正修掉的原因。现在两条分支分别留痕：形状分支记 Zod 的出错路径，证据分支记被拒的具体摘要，并各附 400 字以内、去掉换行的模型原文摘录，写进插件日志 `plugin.detector_invalid_output` |
+| 1.14.0 | 2026-11-29 | 真正修掉「会话进不了作用域」。1.13.0 让错误可见后，日志直接指出 `PRESET_MOUNT_AMBIGUOUS`：冷路径在**整个 Host 范围**数有几个 `standard` 挂载，而不是认「本次租到的那个」。cordis 的预设 generation 是延迟退役的——只要还有老会话握着旧 generation 就一直存活，所以只要本机任一个老会话没关，**每开一个新会话就必然失败一次**，30~60 秒一次永不停止。热路径 `standingMountFor` 一直是按父作用域 key 认的，冷路径才是例外。现在只认本次租到的 key；两个挂载抢同一个 key 仍判歧义，一个都没有仍判失效，判定没放宽 |
+| 1.13.0 | 2026-11-29 | 让「会话进不了作用域」这个更早的卡点变成可诊断的。本会话每 30~60 秒刷一次 `V2_SESSION_PRESET_GENERATION_UNAVAILABLE`，日志一小时 60 次，而它和 baseline 是同一类病：`acquireStockColdPreset` 的四条失败路径（preset 不是 standard、取不到生成、挂载不满足、配置解析不出）全部 `return undefined`，`currentStockPresetMount` 里「标准挂载不是恰好一个」还把「零个」和「多个」合并成同一个结果，`catch` 连 preset 注册表抛的是 `not-found` 还是 `invalid` 都吞掉。现在每条路径上报一个固定 slug（`PRESET_NOT_STANDARD` / `PRESET_SCOPE_UNAVAILABLE` / `PRESET_MOUNT_NOT_LIVE` / `PRESET_MOUNT_AMBIGUOUS` / `PRESET_MOUNT_STALE` / `PRESET_CONFIGURATION_UNRESOLVED`），经插件日志 `plugin.preset_failure` 落盘；判定一条都没放宽 |
+
+| 1.40.0 | 2026-12-18 | 新增「一键静默整理」：设置页对「待处理」里除路由不可用之外的历史批次统一重开一次（等全会话静默后重抓基线、保留原失败记录），带进度条与失败原因；检测器判失败且可重试时自动退避重试一次 |
+| 1.40.1 | 2026-12-18 | 修复 v1.40.0 上线后重启即卡死：重开的历史批次结束时落在持久游标之后时，启动恢复会写出越界的批次基线，触发 `Batch baseline binding must stay inside the durable cursor range`，整个运行时 `V2_PIPELINE_FAILED` 反复重启仍失败。另把恢复阶段改为每会话单独加锁、检测器恢复的所有游标推进合并成一次整库写入 |
+| 1.40.2 | 2026-12-18 | 修复实测中 Windows 外部进程短暂占用存储文件（`EPERM`/`EBUSY`/`EACCES` rename）导致恢复扫描或一键静默整理整轮中断：`run2skill_v2` 域写入边界增加最长约 8 秒的退避重试（`global.set` / `table.put` / `table.delete` / `table.update`），表格更新改为读-算-写重试而不再重放非幂等 transform，瞬时错误之外照常立即抛出 |
+| 1.40.3 | 2026-12-18 | 修复一键静默整理实测中大批批次被判 `INVALID_DETECTOR_OUTPUT`（模型回答 READY 却只引用 `carry` 回补的更早证据、没有引用本批窗口证据）：检测输入给 carry 回补的旧观测打 `restoredFromCarry: true` 标记，检测提示词明确「READY 每条意图必须至少引用一条本窗口未标记观测的 `evidenceDigest`，只有回补证据时应留在 `DEFER` 或省略」；整理服务单批等待上限 10→15 分钟 |
+| 1.40.4 | 2026-12-18 | 阶段模型调用失败诊断：`MODEL_STREAM_FAILED` / `MODEL_TIMEOUT` / `MODEL_ABORTED` / `MODEL_OUTPUT_TRUNCATED` / `MODEL_TERMINAL_INVALID` 时把阶段、提供方、模型、耗时、已收字符数、错误事实与结束原因追加到 `~/.dsh/dsh-run2skill/logs/stage-errors.log`（单行 JSON，仅诊断、不改变判定与重试） |
+| 1.40.5 | 2026-12-18 | 修复停用提供方（`NO_ADAPTER`）的冻结路由导致一键静默整理反复 `MODEL_STREAM_FAILED`：冻结/重开路由时跳过本机未注册的提供方并改用配置兜底路由；检测认领时发现提供方已无适配器，直接把批次停为 `NEEDS_ATTENTION / ROUTE_UNAVAILABLE` 且不调用模型 |
+| 1.40.6 | 2026-12-19 | 修复「整份日志恢复永远到不了 `COMPLETE`」的核心卡点：根日志扫描被 50ms 时间片切在某个会话后，只要还有一个会话有新事件，下一批就要去补未访问的会话、又被时间片切断，于是循环吐 `MORE`，恢复永远停在 `RECOVERING`，一键静默整理跑完新意图也卡在 `WAITING_FOR_QUIESCENCE`；改为跨批次累计本轮扫描已访问的会话，全部访问过才 `COMPLETE`；同时游标恢复元数据（`headerRevision` / 前缀摘要）未变化时不再重写整份全局存储 |
+| 1.39.0 | 2026-12-04 | 修复冻结后用户继续说话会作废已得出意图的问题（`SESSION_TAIL_ADVANCED` 不再误伤） |
 
 详细改动、验证过程与回滚方法见 [软件升级迭代记录.md](软件升级迭代记录.md)。
 

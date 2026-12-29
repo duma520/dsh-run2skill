@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
-import { isAbsolute, join, relative, resolve } from 'node:path'
+import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import {
   DshV2RootManifestAdapter,
@@ -48,7 +48,26 @@ function nodeContextFileSystem(options: { readonly driftAfterRead?: boolean } = 
   return {
     calls,
     filesystem: {
-      resolve: async (path: string, options?: { cwd?: string }) => target(resolve(options?.cwd ?? '', path)),
+      // Mirrors the real port: resolve follows links through realpath and, when
+      // the tail does not exist, re-attaches the missing suffix to the nearest
+      // existing ancestor instead of throwing. A purely lexical resolve would
+      // let a root-entry link escape look contained, which the real one never is.
+      resolve: async (path: string, options?: { cwd?: string }) => {
+        const lexical = resolve(options?.cwd ?? '', path)
+        const suffix: string[] = []
+        let probe = lexical
+        for (;;) {
+          try {
+            return target(join(await realpath(probe), ...suffix))
+          } catch (error) {
+            if (!missing(error)) throw error
+            const parent = dirname(probe)
+            if (parent === probe) return target(lexical)
+            suffix.unshift(basename(probe))
+            probe = parent
+          }
+        }
+      },
       contains: (parent: { targetKey: string }, child: { targetKey: string }) => {
         const path = relative(parent.targetKey, child.targetKey)
         return path === '' || (!path.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`)
@@ -245,6 +264,85 @@ describe('DshV2RootManifestAdapter', () => {
     await expect(unstable.capture('sl_session')).resolves.toMatchObject({ complete: false })
   })
 
+  it('names the exact failure branch so a stuck baseline is diagnosable from the log', async () => {
+    const root = await tempRoot()
+    const project = join(root, 'project')
+    await mkdir(join(project, '.git'), { recursive: true })
+    const configuration: StockSkillRuntimeConfiguration = {
+      profile: 'web', presetId: 'standard', providerName: 'filesystem', includeDefaultRoots: true,
+      customSkillDirs: [], configuredDshHome: join(root, 'dsh-home'), configuredAgentsHome: join(root, 'agents-home'),
+    }
+    // Every branch returns the same `complete: false` record, so without this
+    // reason the stored batch cannot tell "no Session" from "the skill tree
+    // moved" from "the Runtime catalog came back partial".
+    const reasons: string[] = []
+    const report = (reason: string, key: string): void => {
+      reasons.push(`${reason}:${key}`)
+    }
+
+    await new DshV2RootManifestAdapter({
+      resolveSession: () => undefined,
+      runtimeCatalog: runtime(),
+      reportUnavailable: report,
+    }).capture('sl_missing')
+    expect(reasons.at(-1)).toBe('BASELINE_SESSION_UNAVAILABLE:sl_missing')
+
+    await new DshV2RootManifestAdapter({
+      resolveSession: () => ({
+        cwd: project,
+        filesystem: {},
+        configuration: { ...configuration, usesContextFileSystem: true },
+      }),
+      runtimeCatalog: runtime(),
+      reportUnavailable: report,
+    }).capture('sl_fs')
+    expect(reasons.at(-1)).toBe('BASELINE_FILESYSTEM_UNAVAILABLE:sl_fs')
+
+    await new DshV2RootManifestAdapter({
+      resolveSession: () => ({ cwd: project, configuration: { ...configuration, profile: 'desktop' as 'web' } }),
+      runtimeCatalog: runtime(),
+      reportUnavailable: report,
+    }).capture('sl_root')
+    expect(reasons.at(-1)).toBe('BASELINE_ROOT_MANIFEST_UNAVAILABLE:sl_root')
+
+    await new DshV2RootManifestAdapter({
+      resolveSession: () => ({ cwd: project, configuration }),
+      runtimeCatalog: runtime(async () => ({ complete: false, runtimeCatalogDigest: '0'.repeat(64) })),
+      reportUnavailable: report,
+    }).capture('sl_runtime')
+    expect(reasons.at(-1)).toBe('BASELINE_RUNTIME_INCOMPLETE:sl_runtime')
+
+    await new DshV2RootManifestAdapter({
+      resolveSession: () => ({ cwd: project, configuration }),
+      runtimeCatalog: runtime(async () => {
+        await write(join(project, '.dsh', 'skills', 'late', 'SKILL.md'), '# late')
+        return { complete: true, runtimeCatalogDigest: 'b'.repeat(64) }
+      }),
+      reportUnavailable: report,
+    }).capture('sl_unstable')
+    expect(reasons.at(-1)).toBe('BASELINE_ROOT_MANIFEST_UNSTABLE:sl_unstable')
+
+    await new DshV2RootManifestAdapter({
+      resolveSession: () => ({ cwd: project, configuration }),
+      runtimeCatalog: {
+        observeRuntimeCatalog: async () => {
+          throw new Error('catalog exploded')
+        },
+      },
+      reportUnavailable: report,
+    }).capture('sl_threw')
+    expect(reasons.at(-1)).toBe('BASELINE_THREW:sl_threw')
+
+    // A reporter that throws must not break capture: the reason is observation.
+    await expect(new DshV2RootManifestAdapter({
+      resolveSession: () => undefined,
+      runtimeCatalog: runtime(),
+      reportUnavailable: () => {
+        throw new Error('reporter exploded')
+      },
+    }).capture('sl_safe')).resolves.toMatchObject({ complete: false })
+  })
+
   it('fails closed on environment drift, runtime incompleteness, or a mixed root/catalog sample', async () => {
     const root = await tempRoot()
     const project = join(root, 'project')
@@ -287,6 +385,49 @@ describe('DshV2RootManifestAdapter', () => {
     expect((await drifted.capture('sl_session')).complete).toBe(false)
   })
 
+  it('skips a dangling root-entry link instead of failing the whole baseline', async () => {
+    const root = await tempRoot()
+    const project = join(root, 'project')
+    await mkdir(join(project, '.git'), { recursive: true })
+    const skillRoot = join(project, '.dsh', 'skills')
+    await mkdir(join(skillRoot, 'healthy'), { recursive: true })
+    await write(join(skillRoot, 'healthy', 'SKILL.md'), '# healthy')
+    // A link whose target was deleted. `~/.agents/skills/ego-browser` is exactly
+    // this on a real machine, and it used to fail every capture with no visible
+    // reason. The healthy skill beside it must still be observed.
+    const gone = join(root, 'deleted')
+    await mkdir(gone, { recursive: true })
+    await symlink(gone, join(skillRoot, 'dangling'), process.platform === 'win32' ? 'junction' : 'dir')
+    await rm(gone, { recursive: true, force: true })
+    const configuration: StockSkillRuntimeConfiguration = {
+      profile: 'web', presetId: 'standard', providerName: 'filesystem', includeDefaultRoots: true,
+      customSkillDirs: [], configuredDshHome: join(root, 'dsh-home'), configuredAgentsHome: join(root, 'agents-home'),
+    }
+    const context = nodeContextFileSystem()
+    const capture = async () => new DshV2RootManifestAdapter({
+      resolveSession: () => ({
+        cwd: project,
+        filesystem: context.filesystem,
+        configuration: { ...configuration, usesContextFileSystem: true },
+      }),
+      runtimeCatalog: runtime(),
+      environment: {}, homeDirectory: () => join(root, 'home'),
+    }).capture('sl_session')
+
+    const withDangling = await capture()
+    expect(withDangling.complete).toBe(true)
+    // Guards the guard: if the context scanner were skipped and the disk scanner
+    // ran instead, this test would keep passing after the link-throw returns.
+    expect(context.calls.listDir).toBeGreaterThan(0)
+
+    // Skipping means the link contributed nothing: dropping it must leave the
+    // digest untouched. If it were being read or hashed, the two would differ.
+    await rm(join(skillRoot, 'dangling'), { recursive: true, force: true })
+    const withoutDangling = await capture()
+    expect(withoutDangling.complete).toBe(true)
+    expect(withoutDangling.rootManifestDigest).toBe(withDangling.rootManifestDigest)
+  })
+
   it('fails closed on a root-entry link escape or a bounded streaming scan overflow', async () => {
     const root = await tempRoot()
     const project = join(root, 'project')
@@ -322,5 +463,68 @@ describe('DshV2RootManifestAdapter', () => {
       internalPolicy: { maxTotalBytes: 32 },
     })
     expect((await bounded.capture('sl_session')).complete).toBe(false)
+  })
+
+  it('sizes the default ceilings above the cost this machine actually pays', async () => {
+    // Regression guard for v1.29.2. The defaults used to be 5 s / 60 s, sitting
+    // just *below* the real cost, so a capture that had already finished all of
+    // its work was still thrown away: `root manifest user-dsh deadline after
+    // 5007ms of 5000ms` and `runtime catalog deadline after 80274ms of 60000ms`
+    // both appeared in the log with the baseline discarded (532 batches, 5
+    // complete). A ceiling that fails completed work is worse than no ceiling,
+    // so the assertion is about the relationship, not the exact numbers: each
+    // ceiling must exceed the worst observed cost with room to spare.
+    //
+    // If someone lowers these later they must justify it against a *measured*
+    // pass, not against the old constant.
+    const policy = new DshV2RootManifestAdapter({
+      resolveSession: () => undefined,
+      runtimeCatalog: runtime(),
+      environment: {},
+      homeDirectory: () => process.env.USERPROFILE ?? process.env.HOME ?? '',
+    }).debugPolicy()
+    expect(policy.maxDurationMs).toBeGreaterThan(5_007)
+    expect(policy.maxCatalogDurationMs).toBeGreaterThan(80_274)
+    expect(policy.readConcurrency).toBeGreaterThan(1)
+  })
+
+  it('gives the runtime catalog its own budget so a slow catalog cannot kill the root passes', async () => {
+    const root = await tempRoot()
+    const project = join(root, 'project')
+    await mkdir(join(project, '.git'), { recursive: true })
+    await write(join(project, '.dsh', 'skills', 'workflow', 'SKILL.md'), '# workflow')
+    const configuration: StockSkillRuntimeConfiguration = {
+      profile: 'web', presetId: 'standard', providerName: 'filesystem', includeDefaultRoots: true,
+      customSkillDirs: [], configuredDshHome: join(root, 'dsh-home'), configuredAgentsHome: join(root, 'agents-home'),
+    }
+    // The catalog takes longer than the whole root-manifest ceiling. Before the
+    // split it shared one deadline, so every capture died on the second root pass
+    // and the log only ever said `root manifest budget exceeded: deadline`.
+    const slowCatalog = runtime(async () => {
+      await new Promise(resolve => setTimeout(resolve, 400))
+      return { complete: true, runtimeCatalogDigest: 'c'.repeat(64) }
+    })
+    const adapter = new DshV2RootManifestAdapter({
+      resolveSession: () => ({ cwd: project, configuration }),
+      runtimeCatalog: slowCatalog,
+      environment: {},
+      homeDirectory: () => join(root, 'home'),
+      internalPolicy: { maxDurationMs: 100, maxCatalogDurationMs: 2_000 },
+    })
+    await expect(adapter.capture('sl_session')).resolves.toMatchObject({ complete: true })
+
+    // The catalog keeps its own ceiling: too small a catalog budget still fails,
+    // and now names the stage instead of an ambiguous `deadline`.
+    let detail: string | undefined
+    const tooSlow = new DshV2RootManifestAdapter({
+      resolveSession: () => ({ cwd: project, configuration }),
+      runtimeCatalog: slowCatalog,
+      environment: {},
+      homeDirectory: () => join(root, 'home'),
+      internalPolicy: { maxDurationMs: 100, maxCatalogDurationMs: 1 },
+      reportUnavailable: (_reason, _key, value) => { detail = value },
+    })
+    await expect(tooSlow.capture('sl_session')).resolves.toMatchObject({ complete: false })
+    expect(detail).toContain('runtime catalog deadline')
   })
 })

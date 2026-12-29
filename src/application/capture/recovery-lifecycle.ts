@@ -123,6 +123,8 @@ export class RecoveryLifecycle<Candidate = TurnIngressCandidate> {
   #probeTimer: ScheduledHandle | undefined
   #scanAbort = new AbortController()
   readonly #reportFailure: (error: unknown) => void
+  readonly #onStage: (stage: string, elapsedMs: number) => void
+  readonly #blockStartupOnInitialPass: boolean
 
   constructor(
     private readonly factory: RecoveryRuntimeFactory<Candidate>,
@@ -139,6 +141,25 @@ export class RecoveryLifecycle<Candidate = TurnIngressCandidate> {
       now?: () => number
       coordinate?: (candidate: Candidate) => CandidateCoordinate
       reportFailure?: (error: unknown) => void
+      /**
+       * Reports how long one recovery pass spent in each stage. DSH takes about ten
+       * minutes to become usable on this machine, and the plugin log could not say
+       * which stage owned that time: `plugin.ready` is written when `start()` returns,
+       * so a runtime that never publishes looks identical to a slow scan. Each call
+       * gets a `stage` name and the elapsed milliseconds since the pass began.
+       */
+      onStage?: (stage: string, elapsedMs: number) => void
+      /**
+       * Whether `start()` waits for the first recovery pass to finish.
+       *
+       * `true` (the default) keeps the original contract and the existing tests
+       * meaningful. The Host sets `false` so plugin load is not held for the whole
+       * historical replay — on this machine that was a ~10 minute gap between
+       * `plugin.apply` and `plugin.ready` (43 Session roots, ~250 MB of logs). The
+       * baseline gate still awaits `whenIdle()`, so nothing downstream starts
+       * trusting a baseline that has not been replayed yet.
+       */
+      blockStartupOnInitialPass?: boolean
     } = {},
   ) {
     this.#maxQueuedCandidates = options.maxQueuedCandidates ?? CAPTURE_QUEUE_LIMIT
@@ -162,6 +183,8 @@ export class RecoveryLifecycle<Candidate = TurnIngressCandidate> {
     this.#now = options.now ?? Date.now
     this.#coordinate = options.coordinate ?? defaultCoordinate
     this.#reportFailure = options.reportFailure ?? (() => {})
+    this.#onStage = options.onStage ?? (() => {})
+    this.#blockStartupOnInitialPass = options.blockStartupOnInitialPass ?? true
   }
 
   get status(): RecoveryLifecycleStatus {
@@ -174,6 +197,11 @@ export class RecoveryLifecycle<Candidate = TurnIngressCandidate> {
       this.#started = true
       this.#status = 'RECOVERING'
       this.#beginRecovery()
+      if (!this.#blockStartupOnInitialPass) {
+        // Return an already-resolved promise: the replay continues in the
+        // background and `whenIdle()` is the only waiter that needs its end state.
+        return Promise.resolve()
+      }
     }
     return this.#recoverPromise ?? Promise.resolve()
   }
@@ -206,6 +234,26 @@ export class RecoveryLifecycle<Candidate = TurnIngressCandidate> {
         .filter((value): value is Promise<void> => value !== undefined)
       if (pending.length === 0) return
       await Promise.allSettled(pending)
+    }
+  }
+
+  /**
+   * Same wait as `whenIdle()`, but gives up after `timeoutMs` and reports whether
+   * the lifecycle actually settled. The historical replay takes 13 minutes on this
+   * machine; the pre-Turn baseline gate must not be held for that long, yet it also
+   * must not read a half-scanned snapshot. Letting the caller decide what a timed-out
+   * wait means is the only honest option: it skips this Turn and retries the next.
+   */
+  async settleWithin(timeoutMs: number): Promise<boolean> {
+    if (timeoutMs <= 0) return false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<false>(resolve => {
+      timer = setTimeout(() => resolve(false), timeoutMs)
+    })
+    try {
+      return await Promise.race([this.whenIdle().then(() => true as const), timeout])
+    } finally {
+      if (timer !== undefined) this.#cancelScheduled(timer)
     }
   }
 
@@ -258,31 +306,45 @@ export class RecoveryLifecycle<Candidate = TurnIngressCandidate> {
   async #recover(): Promise<void> {
     this.#status = 'RECOVERING'
     this.#recoveryLag = true
+    // Wall-clock stamps per stage. DSH's own startup on this machine is ~10 minutes
+    // and the log could not attribute any of it: `plugin.ready` only says when
+    // `start()` returned, not whether `open()` hung, the gap scan crawled, or the
+    // first drain never finished. Stamp every stage boundary so the next occurrence
+    // names the culprit instead of being diagnosed by elimination.
+    const startedAt = Date.now()
+    const stage = (name: string) => this.#onStage(name, Date.now() - startedAt)
+    stage('recover.begin')
     try {
       const previous = this.#runtime
       this.#runtime = undefined
       if (previous !== undefined) await previous.close()
+      stage('recover.previous_closed')
       if (this.#disposed) return
       this.#scanAbort = new AbortController()
       const runtime = await this.factory.open()
+      stage('recover.factory_opened')
       if (this.#disposed) {
         await runtime.close()
         return
       }
       this.#runtime = runtime
       await this.#scanUntilComplete(runtime, true)
+      stage('recover.scan_complete')
       for (const key of this.#failedKeys) this.#candidateKeys.delete(key)
       this.#failedKeys.clear()
       await this.#beginDrain(true)
+      stage('recover.drained')
       if (this.#disposed || this.#isDegraded()) return
       this.#status = 'READY'
       this.#recoveryLag = false
+      stage('recover.ready')
       if (this.#queue.length > 0) this.#beginDrain()
     } catch (error) {
       // Swallowing the error used to leave only a generic
       // RECOVERY_BACKEND_UNAVAILABLE behind, so a permanently broken Session log
       // looked exactly like a transient backend failure. Keep the cause.
       if (!this.#disposed) {
+        stage('recover.failed')
         this.#reportRecoveryFailure(error)
         this.#degrade('RECOVERY_BACKEND_UNAVAILABLE', { sessionId: 'global' })
       }

@@ -4,7 +4,7 @@ const MAX_TIMER_DELAY_MS = 2_147_483_647
 
 export interface V2PipelineBatchScheduler {
   start(): Promise<void>
-  prepareSessionWindow(sessionLifecycleKey: string): Promise<void>
+  prepareSessionWindow(sessionLifecycleKey: string): Promise<boolean>
   observe(observation: TurnObservationV2): Promise<void>
   requestSynthesis?(sessionLifecycleKey: string): Promise<{
     readonly changed: boolean
@@ -97,12 +97,12 @@ export class Run2skillV2PipelineRuntime {
     }
   }
 
-  async prepareSessionWindow(sessionLifecycleKey: string): Promise<void> {
+  async prepareSessionWindow(sessionLifecycleKey: string): Promise<boolean> {
     if (!this.#started) await this.start()
     this.#assertOpen()
-    return await this.#enqueue(async () => {
-      await this.#batchScheduler.prepareSessionWindow(sessionLifecycleKey)
-    })
+    return await this.#enqueue(async () => (
+      this.#batchScheduler.prepareSessionWindow(sessionLifecycleKey)
+    ))
   }
 
   async observe(observation: TurnObservationV2): Promise<void> {
@@ -183,7 +183,7 @@ export class Run2skillV2PipelineRuntime {
     throw new Error('Run2Skill v2 pipeline drain limit reached')
   }
 
-  #enqueue(operation: () => Promise<void>): Promise<void> {
+  #enqueue<T = void>(operation: () => Promise<T>): Promise<T> {
     const result = this.#tail.catch(() => undefined).then(operation)
     this.#tail = result.then(
       () => { this.#schedule() },

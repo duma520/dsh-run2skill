@@ -54,6 +54,13 @@ export interface ObservationBatchResult {
   readonly batch?: SessionBatchV2
 }
 
+export interface RetroactiveReopenResult {
+  readonly batchId: string
+  readonly reopened: boolean
+  readonly reason?: 'MISSING' | 'NOT_ELIGIBLE' | 'ROUTE_UNAVAILABLE' | 'SESSION_BUSY'
+  readonly batch?: SessionBatchV2
+}
+
 interface FreezeCandidate {
   readonly observations: readonly TurnObservationV2[]
   readonly reasons: readonly SessionBatchV2['triggerReasons'][number][]
@@ -131,11 +138,34 @@ export class SessionBatchCoordinator {
     return this.#global.runExclusive(async current => {
       const cursor = current.sessions[sessionLifecycleKey]
       const afterTurnEndSeq = this.#windowStart(cursor)
-      if (cursor?.batchManifestBaseline?.afterTurnEndSeq === afterTurnEndSeq) return { value: false }
+      const atPreTurnBoundary = (cursor?.observedThroughTurnEndSeq ?? 0) === afterTurnEndSeq
+      const existing = cursor?.batchManifestBaseline
+      // Reuse a baseline only when it is complete, or when a retry could not
+      // improve it anyway. An incomplete baseline is a failed capture, not an
+      // observed fact: reusing it turns one transient failure into a permanent
+      // one, because the window start does not move again until a new batch is
+      // frozen — and that batch inherits this same failed baseline. A retry is
+      // only meaningful at the pre-turn boundary; past it the manifest already
+      // covers later Turns and could not honestly describe the "before" state.
+      if (
+        existing?.afterTurnEndSeq === afterTurnEndSeq
+        && (existing.complete || !atPreTurnBoundary)
+      ) return { value: false }
+      // The gate runs just before a Turn starts, but by then the previous Turn's
+      // observation is usually already durable, so `observedThroughTurnEndSeq`
+      // sits ahead of the window start whenever detection has not frozen that
+      // Turn into a batch yet. Capturing here would describe a moment *after* the
+      // Turn the batch will start with, and `#safeBaseline` would dutifully mark
+      // it incomplete. That record then sticks: every freeze in the window reuses
+      // the same "incomplete" verdict and the batch is born without a baseline.
+      // Refusing to capture is the honest answer — the gate retries on later
+      // steps, and detection catches up during the Turn because a running Turn
+      // adds no further observations.
+      if (!atPreTurnBoundary) return { value: false }
       const baseline = await this.#safeBaseline(
         sessionLifecycleKey,
         afterTurnEndSeq,
-        (cursor?.observedThroughTurnEndSeq ?? 0) === afterTurnEndSeq,
+        atPreTurnBoundary,
       )
       const nextCursor: SessionCursorV2 = {
         observedThroughTurnEndSeq: cursor?.observedThroughTurnEndSeq ?? 0,
@@ -178,9 +208,19 @@ export class SessionBatchCoordinator {
       const observationChanged = stored === undefined
       if (observationChanged) await this.#observations.put(observation.observationId, observation)
       const windowStart = this.#windowStart(cursor)
-      const boundBaseline = cursor?.batchManifestBaseline?.afterTurnEndSeq === windowStart
-        ? cursor.batchManifestBaseline
-        : undefined
+      const bound = cursor?.batchManifestBaseline
+      // An incomplete baseline is a failed or stale capture, not an observed
+      // fact: reusing it copies one capture failure into this batch and into
+      // every batch derived from it. Treat it as absent and try again, but only
+      // at the pre-turn boundary — past it the manifest already covers later
+      // Turns and could not honestly describe the "before" state.
+      const boundBaseline = bound?.afterTurnEndSeq === windowStart && bound.complete ? bound : undefined
+      // This capture happens *after* the Turn ended, so the manifest already
+      // reflects that Turn's writes. It is a "current" snapshot, never the
+      // "before" state a batch needs, and the boundary flag stays false on
+      // purpose: a batch whose baseline came from here would silently describe
+      // the wrong moment. The pre-Turn capture has exactly one legitimate
+      // source — the host's pre-step gate, which runs before the Turn starts.
       const baseline = boundBaseline ?? (
         stored === undefined
           ? await this.#safeBaseline(observation.sessionLifecycleKey, windowStart, false)
@@ -289,23 +329,143 @@ export class SessionBatchCoordinator {
     })
   }
 
+  /**
+   * Reopens a terminal NEEDS_ATTENTION batch for one more detection attempt
+   * (the silent-consolidation channel). Only the detector is retried: the
+   * frozen observation manifest and range stay untouched, so the batch keeps
+   * its identity. What changes:
+   *  - the baseline is re-captured now that every Session is idle, marked with
+   *    `retroactive` so the old (possibly incomplete) capture is not erased;
+   *  - `createdAt` moves to the refresh instant (the batch id does not cover
+   *    timestamps), keeping `observedAt <= createdAt` true;
+   *  - the durable cursor keeps `detectedThroughTurnEndSeq` untouched — it
+   *    never moves backwards — and only hands the old carry and the active
+   *    slot to the reopened batch.
+   */
+  reopenForRetroactiveConsolidation(batchId: string): Promise<RetroactiveReopenResult> {
+    return this.#global.runExclusive<RetroactiveReopenResult>(async current => {
+      const raw = this.#batches.get(batchId)
+      if (raw === undefined) return { value: { batchId, reopened: false, reason: 'MISSING' } }
+      const parsed = SessionBatchV2Schema.safeParse(raw)
+      if (!parsed.success) return { value: { batchId, reopened: false, reason: 'NOT_ELIGIBLE' } }
+      const batch = parsed.data
+      const lifecycleKey = batch.sessionLifecycleKey
+      const cursor = current.sessions[lifecycleKey]
+      // Already reopened by an earlier call and still waiting for the worker:
+      // idempotent success, no second baseline refresh.
+      if (batch.state === 'FROZEN' && cursor?.activeBatchId === batch.batchId) {
+        return { value: { batchId, reopened: true, batch } }
+      }
+      if (batch.state !== 'NEEDS_ATTENTION') {
+        return { value: { batchId, reopened: false, reason: 'NOT_ELIGIBLE' } }
+      }
+      if (
+        batch.routeSnapshot.failureCode === 'ROUTE_UNAVAILABLE'
+        || batch.detector.failureCode === 'ROUTE_UNAVAILABLE'
+      ) return { value: { batchId, reopened: false, reason: 'ROUTE_UNAVAILABLE' } }
+      if (cursor === undefined) return { value: { batchId, reopened: false, reason: 'NOT_ELIGIBLE' } }
+      if (cursor.activeBatchId !== undefined) {
+        return { value: { batchId, reopened: false, reason: 'SESSION_BUSY' } }
+      }
+      const prior = batch.batchManifestBaseline
+      const fresh = await this.#safeBaseline(lifecycleKey, batch.lastTurnEndSeq, true)
+      // Re-resolve the route: a retry is happening because the old attempt
+      // failed, and the frozen snapshot may name a provider this installation
+      // no longer registers. Keep the old snapshot if no usable route resolves;
+      // the detector claim path then parks the batch as ROUTE_UNAVAILABLE.
+      let routeSnapshot = batch.routeSnapshot
+      try {
+        const observations = batch.observationManifest
+          .map(entry => {
+            const stored = this.#observations.get(entry.observationId)
+            return stored === undefined ? undefined : TurnObservationV2Schema.parse(stored)
+          })
+          .filter((item): item is TurnObservationV2 => item !== undefined)
+        if (observations.length > 0) {
+          routeSnapshot = await this.#captureRouteSnapshot(lifecycleKey, observations)
+        }
+      } catch {}
+      const now = this.#isoNow()
+      const priorFailures = [...(prior.retroactive?.priorFailures ?? [])]
+      const latestCall = batch.detector.calls[0]
+      if (latestCall !== undefined || batch.detector.failureCode !== undefined) {
+        priorFailures.push({
+          ...(latestCall === undefined ? {} : { callId: latestCall.callId, outcome: latestCall.outcome }),
+          ...(batch.detector.failureCode === undefined
+            ? {}
+            : { failureCode: batch.detector.failureCode }),
+          recordedAt: batch.updatedAt,
+        })
+      }
+      const refreshedBaseline: SessionBatchV2['batchManifestBaseline'] = {
+        observedAt: fresh.observedAt,
+        rootManifestDigest: fresh.rootManifestDigest,
+        runtimeCatalogDigest: fresh.runtimeCatalogDigest,
+        complete: fresh.complete,
+        ...(fresh.ownershipCandidates === undefined
+          ? {}
+          : { ownershipCandidates: fresh.ownershipCandidates }),
+        retroactive: {
+          reason: 'SILENT_CONSOLIDATION',
+          originalObservedAt: prior.retroactive?.originalObservedAt ?? prior.observedAt,
+          originalComplete: prior.retroactive?.originalComplete ?? prior.complete,
+          refreshedAt: now,
+          ...(priorFailures.length === 0 ? {} : { priorFailures: priorFailures.slice(-8) }),
+        },
+      }
+      const reopened = SessionBatchV2Schema.parse({
+        ...batch,
+        revision: batch.revision + 1,
+        batchManifestBaseline: refreshedBaseline,
+        routeSnapshot,
+        // FROZEN requires no call and no carry; the previous attention carry
+        // moves to the Session cursor so the retry still receives it.
+        detector: { result: 'NOT_RUN', calls: [], intentIds: [], carry: [] },
+        state: 'FROZEN',
+        createdAt: now,
+        updatedAt: now,
+      })
+      await this.#batches.put(batchId, reopened)
+      const nextCursor: SessionCursorV2 = {
+        ...consumeManualSynthesisRequest(
+          withoutBatchManifestBaseline(withoutUndefinedActiveBatch(cursor)),
+          batch.lastTurnEndSeq,
+        ),
+        activeBatchId: batchId,
+        openExperienceCarry: batch.detector.carry,
+        updatedAt: now,
+      }
+      return {
+        value: { batchId, reopened: true, batch: reopened },
+        global: {
+          ...current,
+          sessions: { ...current.sessions, [lifecycleKey]: nextCursor },
+        },
+      }
+    })
+  }
+
   recover(now = this.#now()): Promise<void> {
     if (this.#recovered) return Promise.resolve()
     if (this.#recovery !== undefined) return this.#recovery
-    const attempt = this.#global.runExclusive(async current => {
-      let next = this.#rebuildCursors(current)
-      for (const lifecycleKey of Object.keys(next.sessions).sort()) {
-      const activeId = next.sessions[lifecycleKey]?.activeBatchId
-      if (activeId !== undefined) {
-        continue
+    const attempt = (async () => {
+      // One short atomic rebuild, then one freeze decision per Session. Holding
+      // the global lock across the whole pass froze every other RPC behind all
+      // Sessions at once; a per-Session decision still serializes each freeze
+      // but lets unrelated work interleave between Sessions.
+      await this.#global.runExclusive(async current => ({
+        value: undefined,
+        global: this.#rebuildCursors(current),
+      }))
+      const keys = Object.keys(this.#global.get().sessions).sort()
+      for (const lifecycleKey of keys) {
+        await this.#global.runExclusive(async current => {
+          const result = await this.#freezeOne(current, lifecycleKey, now)
+          return result.changed ? { value: undefined, global: result.global } : { value: undefined }
+        })
       }
-        const result = await this.#freezeOne(next, lifecycleKey, now)
-        next = result.global
-      }
-      return { value: undefined, global: next }
-    }).then(() => {
       this.#recovered = true
-    })
+    })()
     this.#recovery = attempt
     return attempt.finally(() => {
       if (this.#recovery === attempt) this.#recovery = undefined
@@ -409,8 +569,13 @@ export class SessionBatchCoordinator {
       const cursor = sessions[lifecycleKey]
       if (cursor === undefined) throw new SessionBatchStateConflictError('Active batch has no durable Session cursor')
       const batch = active[0]!
+      // The durable carry belongs to the cursor, not to the last terminal
+      // batch: a retroactively reopened batch's carry was moved onto the cursor
+      // by the reopen commit, and the terminal-batch scan above cannot see it.
+      const durableCarry = current.sessions[lifecycleKey]?.openExperienceCarry
       sessions[lifecycleKey] = {
         ...consumeManualSynthesisRequest(cursor, batch.lastTurnEndSeq),
+        ...(durableCarry === undefined ? {} : { openExperienceCarry: durableCarry }),
         activeBatchId: batch.batchId,
         updatedAt: this.#isoNow(),
       }
@@ -459,9 +624,18 @@ export class SessionBatchCoordinator {
     const first = candidate.observations[0]!
     const last = candidate.observations.at(-1)!
     const windowStart = cursor.detectedThroughTurnEndSeq
-    const boundBaseline = cursor.batchManifestBaseline?.afterTurnEndSeq === windowStart
-      ? cursor.batchManifestBaseline
-      : await this.#safeBaseline(lifecycleKey, windowStart, false)
+    const bound = cursor.batchManifestBaseline
+    // Only a complete baseline describes the window honestly. Reusing an
+    // incomplete one would copy an earlier capture failure into this batch and
+    // every batch after it; asking for a fresh capture instead at least gives
+    // the boundary case a chance to succeed.
+    const boundBaseline = bound?.afterTurnEndSeq === windowStart && bound.complete
+      ? bound
+      : await this.#safeBaseline(
+          lifecycleKey,
+          windowStart,
+          (cursor.observedThroughTurnEndSeq ?? 0) === windowStart,
+        )
     const { afterTurnEndSeq: _afterTurnEndSeq, ...baseline } = boundBaseline
     const facts = {
       sessionLifecycleKey: lifecycleKey,
@@ -693,10 +867,18 @@ export class SessionBatchCoordinator {
   }
 
   #windowStart(cursor: SessionCursorV2 | undefined): number {
+    const detected = cursor?.detectedThroughTurnEndSeq ?? 0
     if (cursor?.activeBatchId !== undefined) {
       const active = this.#batches.get(cursor.activeBatchId)
-      if (active !== undefined && !TERMINAL_BATCH_STATES.has(active.state)) return active.lastTurnEndSeq
+      if (active !== undefined && !TERMINAL_BATCH_STATES.has(active.state)) {
+        // A retroactively reopened batch ends behind the durable cursor (the
+        // cursor never moves backwards), so its lastTurnEndSeq must never pull
+        // the window start below detectedThroughTurnEndSeq: a baseline bound
+        // there fails the cursor's "afterTurnEndSeq inside [detected, observed]"
+        // invariant and bricks recovery for that Session.
+        return Math.max(active.lastTurnEndSeq, detected)
+      }
     }
-    return cursor?.detectedThroughTurnEndSeq ?? 0
+    return detected
   }
 }

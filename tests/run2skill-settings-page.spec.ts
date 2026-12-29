@@ -54,9 +54,14 @@ describe('run2skill native settings surface', () => {
     try {
       await fiber
       const tab = registrations.find(item => item.name === 'plugins.bundle.config' && item.key === '@duma520/dsh-run2skill')!
-      const props = (tab.inject as () => { callLearningStatus: (endpoint: string, payload: unknown) => Promise<unknown> })()
+      const props = (tab.inject as () => {
+        callLearningStatus: (endpoint: string, payload: unknown) => Promise<unknown>
+        callConsolidation: (endpoint: string, payload: unknown, signal: AbortSignal) => Promise<unknown>
+      })()
       await expect(props.callLearningStatus('learning/status', { apiVersion: 1 })).resolves.toEqual({ ok: true, value: {} })
-      expect(query).toHaveBeenCalledOnce()
+      await expect(props.callConsolidation('consolidation/status', { apiVersion: 1 }, new AbortController().signal))
+        .resolves.toEqual({ ok: true, value: {} })
+      expect(query).toHaveBeenCalledTimes(2)
     } finally {
       await fiber.dispose()
     }

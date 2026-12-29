@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { DshSessionGapReader } from '../src/adapters/dsh-session/gap-reader.js'
 import {
   DshV2GapScanner,
+  PREFIX_VALIDATION_INTERVAL_MS,
   activateFreshRun2skillV2,
 } from '../src/adapters/dsh-session/v2-gap-scanner.js'
 import type {
@@ -433,6 +434,182 @@ describe('DshV2GapScanner', () => {
     expect(observeTurn).not.toHaveBeenCalled()
   })
 
+  it('gives every root a turn even when the first one eats the whole slice', async () => {
+    // A batch checks the time slice only *after* a root finishes, so the root
+    // that sits first decides whether anyone else is visited this batch. Real
+    // zstd logs make every read cost seconds, so a single root can spend the
+    // whole slice on its own. With a fixed start order the same root goes first
+    // on every pass and the cursors of every other Session never advance: the
+    // scan spins with the CPU pinned, writes state, and reports MORE forever.
+    //
+    // Every Session here is equally expensive and keeps changing between
+    // batches, so the only way the later ones ever get a turn is the rotation.
+    const ids = ['session-a', 'session-b', 'session-c']
+    const sessions = ids.map(id => ({ id, events: [...turn(0, 0)], revision: `${id}-1` }))
+    const clock = { t: CREATED_AT + 100 }
+    const persistence: SessionPersistencePort = {
+      async listSnapshots() {
+        return sessions.map(session => ({ header: header(session.id), revision: session.revision }))
+      },
+      async readFrom(sessionId: string, fromSeq: number) {
+        // A zstd log has to be decompressed from the beginning no matter which
+        // seq is requested, so every read costs the same real seconds here.
+        clock.t += 60
+        const session = sessions.find(candidate => candidate.id === sessionId)!
+        return { meta: header(session.id), events: session.events.filter(event => event.seq >= fromSeq) }
+      },
+    }
+    const domain = createMemoryRun2skillV2Domain()
+    const reader = new DshSessionGapReader(persistence)
+    const observed: string[] = []
+    const observeTurn = vi.fn(async (
+      head: DshSessionHeader,
+      _events: readonly DshSessionEvent[],
+      turnEndSeq: number,
+      _workspace: unknown,
+      recovery: { readonly headerRevision: string; readonly observedLogPrefixDigest: string },
+    ) => {
+      observed.push(head.id)
+      const global = domain.global.get()
+      const key = lifecycleKeyFor(head)
+      await domain.global.set({
+        ...global,
+        sessions: {
+          ...global.sessions,
+          [key]: {
+            ...global.sessions[key]!,
+            observedThroughTurnEndSeq: turnEndSeq,
+            ...recovery,
+            updatedAt: new Date(clock.t).toISOString(),
+          },
+        },
+      })
+      return { status: 'OBSERVED' as const }
+    })
+    await activateFreshRun2skillV2(domain, reader, {
+      now: () => new Date(clock.t).toISOString(),
+    })
+    const scanner = new DshV2GapScanner(reader, domain, { observeTurn }, {
+      resolve: async () => ({ status: 'UNAVAILABLE' }),
+    }, new RuntimeNotices({ now: () => clock.t }), {
+      now: () => clock.t,
+      heapUsed: () => 100,
+    })
+
+    // Every Session closes one more Turn, and every Session keeps moving
+    // between batches — which is what a Session in use does, and what keeps any
+    // of them from being skipped as an unchanged tail.
+    // Sequence numbers are per Session: a gap inside one log makes it unreadable.
+    const nextSeq = new Map(ids.map(id => [id, 5]))
+    for (let batch = 0; batch < ids.length; batch += 1) {
+      for (const session of sessions) {
+        session.events.push(...turn(nextSeq.get(session.id)!, batch + 1))
+        nextSeq.set(session.id, nextSeq.get(session.id)! + 5)
+        session.revision = `${session.id}-${batch + 2}`
+      }
+      await scanner.scanBatch()
+    }
+
+    // One expensive root must not be able to starve the others indefinitely.
+    expect(new Set(observed)).toEqual(new Set(ids))
+  })
+
+  it('appends without re-reading the whole log from seq 0 every scan', async () => {
+    // A running Session appends an event every few seconds, so its revision
+    // changes constantly. Re-proving the committed prefix on every one of those
+    // changes meant re-reading the entire log from seq 0 every scan, which made
+    // a 20 MB Session outrun its own scanner forever. Appending must take the
+    // incremental path; only the timer re-arms the full verification.
+    const persisted = persistenceFixture(turn(0, 0))
+    const domain = createMemoryRun2skillV2Domain()
+    const reader = new DshSessionGapReader(persisted)
+    await activateFreshRun2skillV2(domain, reader, {
+      now: () => new Date(CREATED_AT + 100).toISOString(),
+    })
+    const observeTurn = vi.fn(async (
+      _header: DshSessionHeader,
+      _events: readonly DshSessionEvent[],
+      turnEndSeq: number,
+      _workspace: unknown,
+      recovery: { readonly headerRevision: string; readonly observedLogPrefixDigest: string },
+    ) => {
+      const global = domain.global.get()
+      await domain.global.set({
+        ...global,
+        sessions: {
+          ...global.sessions,
+          [lifecycleKey()]: {
+            ...global.sessions[lifecycleKey()]!,
+            observedThroughTurnEndSeq: turnEndSeq,
+            ...recovery,
+            updatedAt: new Date(CREATED_AT + 200).toISOString(),
+          },
+        },
+      })
+      return { status: 'OBSERVED' as const }
+    })
+    const scanner = new DshV2GapScanner(reader, domain, {
+      observeTurn,
+    }, {
+      resolve: async () => ({ status: 'UNAVAILABLE' }),
+    }, new RuntimeNotices({ now: () => CREATED_AT + 200 }), {
+      now: () => CREATED_AT + 200,
+      heapUsed: () => 100,
+    })
+    persisted.readCalls.length = 0
+
+    persisted.events.push(...turn(5, 1))
+    persisted.revision = 'rev-2'
+    await expect(scanner.scanBatch()).resolves.toMatchObject({ status: 'COMPLETE' })
+
+    persisted.events.push(...turn(10, 2))
+    persisted.revision = 'rev-3'
+    await expect(scanner.scanBatch()).resolves.toMatchObject({ status: 'COMPLETE' })
+
+    persisted.events.push(...turn(15, 3))
+    persisted.revision = 'rev-4'
+    await expect(scanner.scanBatch()).resolves.toMatchObject({ status: 'COMPLETE' })
+
+    expect(observeTurn).toHaveBeenCalledTimes(3)
+    // Three appends, three scans, but the log was read from the beginning once.
+    expect(persisted.readCalls.filter(call => call === 0)).toHaveLength(1)
+    expect(persisted.readCalls).toEqual([0, 10, 15])
+  })
+
+  it('still catches a rewritten prefix once the validation interval elapses', async () => {
+    let clock = CREATED_AT + 200
+    const persisted = persistenceFixture([...turn(0, 0), ...turn(5, 1)])
+    const domain = createMemoryRun2skillV2Domain()
+    const reader = new DshSessionGapReader(persisted)
+    await activateFreshRun2skillV2(domain, reader, {
+      now: () => new Date(CREATED_AT + 100).toISOString(),
+    })
+    const build = () => new DshV2GapScanner(reader, domain, {
+      observeTurn: vi.fn(async () => ({ status: 'OBSERVED' as const })),
+    }, {
+      resolve: async () => ({ status: 'UNAVAILABLE' }),
+    }, new RuntimeNotices({ now: () => clock }), {
+      now: () => clock,
+      heapUsed: () => 100,
+    })
+    const scanner = build()
+
+    persisted.events.push(...turn(10, 2))
+    persisted.revision = 'rev-2'
+    await expect(scanner.scanBatch()).resolves.toMatchObject({ status: 'COMPLETE' })
+
+    // Same length, different bytes: only the prefix digest can notice this, and
+    // the window has to actually close before it is checked again.
+    persisted.events = [...turn(0, 0), ...turn(5, 99), ...turn(10, 2)]
+    persisted.revision = 'rev-rewritten'
+    await expect(scanner.scanBatch()).resolves.toMatchObject({ status: 'COMPLETE' })
+
+    clock += PREFIX_VALIDATION_INTERVAL_MS
+    await expect(scanner.scanBatch()).resolves.toMatchObject({
+      status: 'UNAVAILABLE', healthCode: 'SESSION_LOG_ROLLBACK',
+    })
+  })
+
   it('does not report a rollback after crashing between observation and scanner bookkeeping', async () => {
     const persisted = persistenceFixture(turn(0, 0))
     const domain = createMemoryRun2skillV2Domain()
@@ -661,7 +838,16 @@ describe('DshV2GapScanner', () => {
 
     await expect(scanner.scanBatch()).resolves.toMatchObject({ status: 'MORE' })
     expect(observeTurn).not.toHaveBeenCalled()
-    await expect(scanner.scanBatch()).resolves.toMatchObject({ status: 'COMPLETE' })
+    // Each batch starts where the previous one stopped, so a batch can end on
+    // the time slice before every root has been visited. Run until the scan
+    // settles and assert the property this test is about: the tail that was
+    // already inspected must not cost the changed Session its Turn, and it must
+    // be observed exactly once.
+    let status = 'MORE'
+    for (let batch = 0; batch < 8 && status === 'MORE'; batch += 1) {
+      status = (await scanner.scanBatch()).status
+    }
+    expect(status).toBe('COMPLETE')
     expect(observeTurn).toHaveBeenCalledTimes(1)
     expect(observeTurn.mock.calls[0]?.[0].id).toBe(second.id)
   })
@@ -840,6 +1026,133 @@ describe('DshV2GapScanner', () => {
     observeTurn.mockClear()
     await expect(scanner.scanBatch()).resolves.toMatchObject({ status: 'COMPLETE' })
     expect(observeTurn.mock.calls.map(call => call[0].id)).not.toContain(unprojectable.id)
+  })
+
+  it('reaches COMPLETE across batches when every Session keeps changing', async () => {
+    // Recovery used to require one single batch to visit every root. The time
+    // slice ends the batch right after an expensive root, so if any Session
+    // keeps getting new events between batches, every batch broke on the slice
+    // and returned MORE forever: recovery never became READY and capture stayed
+    // skipped.
+    const headers = [header('session-a'), header('session-b')]
+    const entries = headers.map(value => ({
+      header: value,
+      revision: 'rev-1',
+      events: [...turn(0, 0)],
+    }))
+    const clock = { t: CREATED_AT + 100 }
+    const persistence: SessionPersistencePort = {
+      async listSnapshots() {
+        return entries.map(entry => ({ header: entry.header, revision: entry.revision }))
+      },
+      async readFrom(sessionId: string, fromSeq: number) {
+        clock.t += 60
+        const entry = entries.find(item => item.header.id === sessionId)!
+        return { meta: entry.header, events: entry.events.filter(event => event.seq >= fromSeq) }
+      },
+    }
+    const domain = createMemoryRun2skillV2Domain()
+    const reader = new DshSessionGapReader(persistence)
+    const observed: string[] = []
+    const observeTurn = vi.fn(async (
+      head: DshSessionHeader,
+      _events: readonly DshSessionEvent[],
+      turnEndSeq: number,
+      _workspace: unknown,
+      recovery: { readonly headerRevision: string; readonly observedLogPrefixDigest: string },
+    ) => {
+      observed.push(head.id)
+      const global = domain.global.get()
+      const key = lifecycleKeyFor(head)
+      await domain.global.set({
+        ...global,
+        sessions: {
+          ...global.sessions,
+          [key]: {
+            ...global.sessions[key]!,
+            observedThroughTurnEndSeq: turnEndSeq,
+            ...recovery,
+            updatedAt: new Date(clock.t).toISOString(),
+          },
+        },
+      })
+      return { status: 'OBSERVED' as const }
+    })
+    await activateFreshRun2skillV2(domain, reader, { now: () => new Date(clock.t).toISOString() })
+    const scanner = new DshV2GapScanner(reader, domain, { observeTurn }, {
+      resolve: async () => ({ status: 'UNAVAILABLE' }),
+    }, new RuntimeNotices({ now: () => clock.t }), {
+      now: () => clock.t,
+      heapUsed: () => 100,
+    })
+    const nextSeq = new Map(headers.map(value => [value.id, 5]))
+    for (let round = 0; round < 2; round += 1) {
+      for (const entry of entries) {
+        const start = nextSeq.get(entry.header.id)!
+        entry.events.push(...turn(start, round + 1))
+        nextSeq.set(entry.header.id, start + 5)
+        entry.revision = `rev-${round + 2}`
+      }
+      const result = await scanner.scanBatch()
+      expect(result.status).toBe(round === 0 ? 'MORE' : 'COMPLETE')
+    }
+    expect(new Set(observed)).toEqual(new Set(headers.map(value => value.id)))
+  })
+
+  it('does not rewrite recovery metadata when the revision and prefix digest are unchanged', async () => {
+    const persisted = persistenceFixture(turn(0, 0))
+    const domain = createMemoryRun2skillV2Domain()
+    const reader = new DshSessionGapReader(persisted)
+    await activateFreshRun2skillV2(domain, reader, {
+      now: () => new Date(CREATED_AT + 100).toISOString(),
+    })
+    persisted.events.push(...turn(5, 1))
+    persisted.revision = 'rev-2'
+    const before = domain.global.get()
+    await domain.global.set({
+      ...before,
+      sessions: {
+        ...before.sessions,
+        [lifecycleKey()]: {
+          ...before.sessions[lifecycleKey()]!,
+          headerRevision: 'rev-2',
+        },
+      },
+    })
+    const observeTurn = vi.fn(async (
+      _header: DshSessionHeader,
+      _events: readonly DshSessionEvent[],
+      turnEndSeq: number,
+      _workspace: unknown,
+      recovery: { readonly headerRevision: string; readonly observedLogPrefixDigest: string },
+    ) => {
+      const global = domain.global.get()
+      await domain.global.set({
+        ...global,
+        sessions: {
+          ...global.sessions,
+          [lifecycleKey()]: {
+            ...global.sessions[lifecycleKey()]!,
+            observedThroughTurnEndSeq: turnEndSeq,
+            ...recovery,
+            updatedAt: new Date(CREATED_AT + 200).toISOString(),
+          },
+        },
+      })
+      return { status: 'OBSERVED' as const }
+    })
+    const scanner = new DshV2GapScanner(reader, domain, { observeTurn }, {
+      resolve: async () => ({ status: 'UNAVAILABLE' }),
+    }, new RuntimeNotices({ now: () => CREATED_AT + 200 }), {
+      now: () => CREATED_AT + 200,
+      heapUsed: () => 100,
+    })
+    await expect(scanner.scanBatch()).resolves.toMatchObject({ status: 'COMPLETE' })
+    persisted.readCalls.length = 0
+    const writes = vi.spyOn(domain.global, 'set')
+    await expect(scanner.scanBatch()).resolves.toMatchObject({ status: 'COMPLETE' })
+    expect(persisted.readCalls).toEqual([10])
+    expect(writes).not.toHaveBeenCalled()
   })
 
 })

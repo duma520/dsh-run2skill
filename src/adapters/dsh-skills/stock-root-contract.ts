@@ -124,11 +124,24 @@ const STOCK_SKILL_FILESYSTEM_PLUGIN = '@deepseek-ai/dsh-skill-filesystem'
  * stand in for the real plugin.
  */
 function branchDeclaresSkillFilesystem(value: unknown, depth = 0): boolean {
-  if (depth > 4 || value === null || typeof value !== 'object') return false
+  // Depth guard against a pathological tree, not against legitimate structure:
+  // the real shipped preset nests three levels deep
+  // (rows -> insert[] -> config.plugins[]) before it reaches skill-filesystem.
+  if (depth > 8 || value === null || typeof value !== 'object') return false
   if (Array.isArray(value)) return value.some(item => branchDeclaresSkillFilesystem(item, depth + 1))
-  const row = value as { readonly name?: unknown; readonly insert?: unknown }
+  const row = value as {
+    readonly name?: unknown
+    readonly insert?: unknown
+    readonly config?: { readonly plugins?: unknown }
+  }
   if (row.name === STOCK_SKILL_FILESYSTEM_PLUGIN) return true
+  // The shipped standard preset declares the skill filesystem under
+  // `insert[0].config.plugins[]`, because it inserts one
+  // `@deepseek-ai/dsh-agent-preset` row whose config carries the plugin list.
+  // Walking only `insert` misses it and the structural fallback never fires -
+  // which is exactly the bug this fallback exists to prevent.
   return branchDeclaresSkillFilesystem(row.insert, depth + 1)
+    || branchDeclaresSkillFilesystem(row.config?.plugins, depth + 1)
 }
 
 export interface StockPresetMountPort {

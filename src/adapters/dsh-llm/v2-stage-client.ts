@@ -1,3 +1,6 @@
+import { appendFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type {
   DshGenerateOptions,
@@ -34,6 +37,41 @@ export class V2StageLlmError extends Error {
   }
 }
 
+function limitedJson(value: unknown, limit: number): unknown {
+  if (value === undefined) return undefined
+  try {
+    const text = JSON.stringify(value)
+    if (text === undefined) return undefined
+    return text.length <= limit ? value : `${text.slice(0, limit)}…`
+  } catch {
+    return String(value).slice(0, limit)
+  }
+}
+
+function errorFacts(error: unknown): Record<string, unknown> {
+  if (!(error instanceof Error)) {
+    return { errorMessage: typeof error === 'string' ? error.slice(0, 600) : undefined }
+  }
+  const record = error as Error & { code?: unknown; failure?: unknown }
+  return {
+    errorName: error.name,
+    errorMessage: error.message.slice(0, 600),
+    ...(record.code === undefined ? {} : { errorCode: limitedJson(record.code, 200) }),
+    ...(record.failure === undefined ? {} : { failure: limitedJson(record.failure, 900) }),
+  }
+}
+
+/** Diagnostic-only: why a stage stream ended without a usable answer. Never affects control flow. */
+function recordStageError(stage: Stage, route: { provider: string; model: string }, facts: Record<string, unknown>): void {
+  if (process.env.VITEST !== undefined) return
+  try {
+    const line = JSON.stringify({ ts: new Date().toISOString(), stage, provider: route.provider, model: route.model, ...facts })
+    appendFileSync(join(homedir(), '.dsh', 'dsh-run2skill', 'logs', 'stage-errors.log'), `${line.slice(0, 4000)}\n`, 'utf8')
+  } catch {
+    // Diagnostics must never change the learning outcome.
+  }
+}
+
 interface StagePolicy {
   readonly maxTokens: number
   readonly maxOutputBytes: number
@@ -63,12 +101,17 @@ const STAGE_POLICIES: Readonly<Record<Stage, StagePolicy>> = Object.freeze({
       'Distinguish explicit lasting constraints and corrections from one-off parameters. Preserve stable project-specific paths only when they are part of the stated rule.',
       'Use DEFER only for a promising experience missing feedback, verification, or required context. Do not infer acceptance from silence or a successful unrelated tool.',
       'Carry items identify separate candidate experiences. Re-read their supplied original evidence and cite current feedback when resolving them; expiry is not acceptance.',
+      'Every carry item states how many further batches it may still wait. When that count is 0 this is the item\'s last chance: either promote it to an Intent in a READY answer, or leave it out entirely. Handing an exhausted item back is discarded, not saved, so a carried item that never matures is a decision you are deferring, not information being preserved.',
       'Choose exactly one result: NONE | DEFER | READY.',
       'NONE schema: {"result":"NONE"}.',
       'DEFER schema: {"result":"DEFER","carry":[{"summary":"string","behaviorSignatureDraft":"64 lowercase hex","evidenceDigests":["64 lowercase hex"]}]}.',
       'READY schema: {"result":"READY","intents":[{"persistenceScope":"PROJECT | USER","experienceType":"WORKFLOW | CONSTRAINT | CORRECTION","applicabilitySummary":"string","keySteps":["string"],"prohibitions":["string"],"evidenceDigests":["64 lowercase hex"],"completeness":{"status":"COMPLETE | INCOMPLETE","blockers":["UPPER_SNAKE_CASE"]}}]}.',
       'For evidenceDigests, use only observations[].evidenceDigest values and copy them exactly.',
+      'Only an observation whose directUserEvidence is non-empty can back a citation. Observations with no User text all share one empty evidenceDigest, and that digest is never citable: citing it claims evidence the User never gave, and the answer is rejected.',
       'Never use directUserEvidence[].excerptDigest values as evidenceDigests.',
+      'Observations marked restoredFromCarry:true are earlier Turns restored from carry only to give a carry item its original context. They are context, not evidence from this window.',
+      'Every READY Intent must cite at least one evidenceDigest from an observation WITHOUT restoredFromCarry (a Turn this batch actually observed). An Intent whose evidenceDigests cite only restoredFromCarry observations is rejected as INVALID_DETECTOR_OUTPUT and the whole batch is lost. When a carry item has no supporting new evidence in this window, keep it in a DEFER carry item or omit it; never promote it to READY on its original evidence alone.',
+      'knownExperiences lists what this project has already learned, plus patterns independently learned by two or more unrelated projects. It is context, not evidence: cite it in no evidenceDigests field, and do not restate an existing entry as a new Intent. Use it to avoid re-learning, to write applicabilitySummary and keySteps with the whole project in view, and to favour a broader rule when this Session refines a pattern already present there. An empty list means this project has learned nothing yet.',
       'Return at most 3 carry items or intents. This stage must not recall, compare, or generate a Skill.',
       'Do not reason aloud. Keep the complete JSON under 4096 UTF-8 bytes and make every prose field concise.',
     ].join('\n'),
@@ -295,6 +338,16 @@ function projectDetectionAuxiliary(
       ...item,
       summary: mode === 'BOUNDED' ? takeUtf8Prefix(item.summary, 256) || '…' : '…',
     })),
+    // Cross-Session context is the first thing to give up when the envelope is
+    // tight: it steers how the Intent is written, but every citation must still
+    // come from the frozen observations, so dropping it never weakens a claim.
+    knownExperiences: mode === 'BOUNDED'
+      ? input.knownExperiences.slice(0, 6).map(entry => ({
+        ...entry,
+        applicabilitySummary: takeUtf8Prefix(entry.applicabilitySummary, 160),
+        keySteps: entry.keySteps.slice(0, 3),
+      }))
+      : [],
   }
 }
 
@@ -389,6 +442,21 @@ export class DshV2StageLlmClient implements BatchDetectorClient {
     return projectDetectionInput(input)
   }
 
+  /**
+   * Whether this installation still registers an adapter for the route's
+   * provider. A route frozen earlier can outlive its adapter; calling it then
+   * takes a full model-call timeout with nothing but MODEL_STREAM_FAILED left
+   * behind. Unknown / unlistable registries are assumed reachable.
+   */
+  isRouteAvailable(route: { readonly provider: string; readonly model: string }): boolean {
+    if (this.llm.listProviders === undefined) return true
+    try {
+      return this.llm.listProviders().some(item => item.id === route.provider)
+    } catch {
+      return true
+    }
+  }
+
   classifyCatalog(input: Parameters<CatalogRecallClassifier['classify']>[0]): Promise<unknown> {
     return this.#call('CATALOG_SCAN', input, routeOf(input))
   }
@@ -460,6 +528,7 @@ export class DshV2StageLlmClient implements BatchDetectorClient {
       signal: controller.signal,
     }
     let timedOut = false
+    const startedAt = Date.now()
     const timeoutMs = stage === 'GENERATION' ? this.#generationTimeoutMs : this.#timeoutMs
     const timer = setTimeout(() => {
       timedOut = true
@@ -491,10 +560,26 @@ export class DshV2StageLlmClient implements BatchDetectorClient {
     } catch (error) {
       if (terminalError !== undefined) throw terminalError
       if (error instanceof V2StageLlmError) throw error
-      if (timedOut) throw new V2StageLlmError('MODEL_TIMEOUT')
-      if (controller.signal.aborted) throw new V2StageLlmError('MODEL_ABORTED')
+      const elapsedMs = Date.now() - startedAt
+      const textLength = assembler.text().length
+      if (timedOut) {
+        recordStageError(stage, route, { outcome: 'MODEL_TIMEOUT', elapsedMs, timeoutMs, textLength, ...errorFacts(error) })
+        throw new V2StageLlmError('MODEL_TIMEOUT')
+      }
+      if (controller.signal.aborted) {
+        recordStageError(stage, route, { outcome: 'MODEL_ABORTED', elapsedMs, textLength, ...errorFacts(error) })
+        throw new V2StageLlmError('MODEL_ABORTED')
+      }
       if (stage === 'CATALOG_SCAN' && error instanceof Error && 'failure' in error
         && confirmedTemporaryFailure(error.failure)) throw new CatalogRecallTemporaryError()
+      recordStageError(stage, route, {
+        outcome: 'MODEL_STREAM_FAILED',
+        elapsedMs,
+        textLength,
+        finish: limitedJson(assembler.finish, 1200),
+        usage: limitedJson(assembler.usage, 300),
+        ...errorFacts(error),
+      })
       throw new V2StageLlmError('MODEL_STREAM_FAILED')
     } finally {
       removeAbortListener()
@@ -502,17 +587,40 @@ export class DshV2StageLlmClient implements BatchDetectorClient {
       this.#active.delete(controller)
     }
     if (timedOut) throw new V2StageLlmError('MODEL_TIMEOUT')
-    if (assembler.finish?.kind === 'aborted') throw new V2StageLlmError('MODEL_ABORTED')
+    if (assembler.finish?.kind === 'aborted') {
+      recordStageError(stage, route, { outcome: 'MODEL_ABORTED', elapsedMs: Date.now() - startedAt, finish: limitedJson(assembler.finish, 1200) })
+      throw new V2StageLlmError('MODEL_ABORTED')
+    }
     if (assembler.finish?.kind === 'max-tokens' || assembler.finish?.kind === 'length') {
+      recordStageError(stage, route, {
+        outcome: 'MODEL_OUTPUT_TRUNCATED',
+        elapsedMs: Date.now() - startedAt,
+        textLength: assembler.text().length,
+        finish: limitedJson(assembler.finish, 1200),
+      })
       throw new V2StageLlmError('MODEL_OUTPUT_TRUNCATED')
     }
     if (assembler.finish?.kind === 'error') {
       if (stage === 'CATALOG_SCAN' && confirmedTemporaryFailure(assembler.finish.failure)) {
         throw new CatalogRecallTemporaryError()
       }
+      recordStageError(stage, route, {
+        outcome: 'MODEL_STREAM_FAILED',
+        elapsedMs: Date.now() - startedAt,
+        textLength: assembler.text().length,
+        finish: limitedJson(assembler.finish, 1200),
+        usage: limitedJson(assembler.usage, 300),
+      })
       throw new V2StageLlmError('MODEL_STREAM_FAILED')
     }
     if (assembler.finish?.kind !== 'stop' || !validUsage(assembler.usage)) {
+      recordStageError(stage, route, {
+        outcome: 'MODEL_TERMINAL_INVALID',
+        elapsedMs: Date.now() - startedAt,
+        textLength: assembler.text().length,
+        finish: limitedJson(assembler.finish, 1200),
+        usage: limitedJson(assembler.usage, 300),
+      })
       throw new V2StageLlmError('MODEL_TERMINAL_INVALID')
     }
     return parseJsonObject(assembler.text())

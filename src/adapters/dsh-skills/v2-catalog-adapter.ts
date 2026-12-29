@@ -14,6 +14,7 @@ import { deriveRecallCandidateId, type CompleteRecallCatalogPort, type RecallCat
 import type { GenerationCatalogPort, GenerationCatalogSnapshot } from '../../application/generation/index.js'
 import { GlobalV2Schema, type ExperienceIntentV2, type SessionBatchV2 } from '../../domain/v2/index.js'
 import type { DshSkillRegistryPort } from './skill-catalog.js'
+import { mapWithConcurrency } from '../bounded-concurrency.js'
 import { parseDshSkillFileForOwnership } from './v2-skill-file.js'
 import {
   listStableContextDirectory,
@@ -29,6 +30,18 @@ const utf8Limited = (maxBytes: number) => z.string().refine(
   value => Buffer.byteLength(value, 'utf8') <= maxBytes,
   `Expected at most ${maxBytes} UTF-8 bytes`,
 )
+/**
+ * The host owns the Skill contract: `SkillSummary.description` is an unbounded string, and
+ * discovery rejects a Skill only for a missing or non-conforming *name*. Bounding the
+ * description here made our schema stricter than the host's, and because a snapshot is
+ * all-or-nothing, one legitimately wordy Skill disabled the entire pipeline with
+ * BASELINE_RUNTIME_INCOMPLETE (measured: `wps-office-suite` at 2623 bytes).
+ *
+ * Accept what the host accepts and keep a generous ceiling purely as a sanity bound —
+ * never truncate, because a silently shortened description would also produce a digest
+ * that does not describe the Skill that is actually on disk.
+ */
+const RUNTIME_DESCRIPTION_LIMIT = 32 * 1024
 const resourceBaseSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('directory'), path: z.string().min(1).max(32 * 1024) }).strict(),
   z.object({ kind: z.literal('url'), url: z.string().min(1).max(32 * 1024) }).strict(),
@@ -36,7 +49,7 @@ const resourceBaseSchema = z.discriminatedUnion('kind', [
 ])
 const runtimeSummarySchema = z.object({
   name: z.string().min(1).max(128).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
-  description: utf8Limited(2 * 1024),
+  description: utf8Limited(RUNTIME_DESCRIPTION_LIMIT),
   whenToUse: utf8Limited(4 * 1024).optional(),
   invocation: z.object({ modelInvocable: z.boolean(), userInvocable: z.boolean() }).strict().optional(),
   source: identity,
@@ -96,6 +109,14 @@ const DEFAULT_OWNERSHIP_CATALOG_POLICY: OwnershipCatalogPolicy = Object.freeze({
   maxDirectoryEntries: 16_384,
   maxCandidateFiles: 4_096,
 })
+
+/**
+ * How many Skill directories the ownership pass reads at once. Measured on this
+ * machine: 146 directories cost 5.2 s read serially and 0.3 s at 16 in flight —
+ * the work is one opendir plus one read per Skill, so it is latency, not CPU.
+ * Sixteen is well below the point where piling on more lanes stops helping.
+ */
+const OWNERSHIP_READ_CONCURRENCY = 16
 
 export interface V2RuntimeCatalogIdentity {
   readonly scope: 'PROJECT' | 'USER'
@@ -625,11 +646,15 @@ export class DshV2CatalogAdapter<TView extends object> {
     const candidates = []
     const fileReads = new Map<string, Promise<OwnershipFileRead>>()
     const directoryIndexes = new Map<string, Promise<OwnershipDirectoryIndex | undefined>>()
-    for (const candidate of runtime.candidates) {
-      // Agent writes are filesystem-observable. Other providers remain covered by
-      // the stable Runtime digest and cannot be granted file-write ownership.
-      if (candidate.raw.provider !== 'filesystem') continue
-      const exact = candidate.raw.path === undefined
+    // Same latency argument as the Agent-filesystem branch below: one opendir plus
+    // one read per Skill, 146 Skills on this machine, four passes per capture.
+    // The two caches are populated synchronously before their promise is awaited,
+    // so concurrent callers share one read instead of racing.
+    const observable = runtime.candidates.filter(candidate => candidate.raw.provider === 'filesystem')
+    const located = await mapWithConcurrency(
+      observable,
+      OWNERSHIP_READ_CONCURRENCY,
+      async (candidate) => candidate.raw.path === undefined
         ? candidate.raw.resourceBase?.kind === 'directory'
           ? await this.#discoverOwnershipFile(
               candidate.raw.resourceBase.path,
@@ -643,8 +668,14 @@ export class DshV2CatalogAdapter<TView extends object> {
           : undefined
         : await this.#readExactOwnershipFile(
             candidate.raw.path, candidate.raw.name, observeBytes, observeCandidateFile, fileReads,
-          )
-      if (exact === undefined) return unavailable
+          ),
+    )
+    for (let index = 0; index < observable.length; index += 1) {
+      const exact = located[index]
+      const candidate = observable[index]
+      // Agent writes are filesystem-observable. Other providers remain covered by
+      // the stable Runtime digest and cannot be granted file-write ownership.
+      if (exact === undefined || candidate === undefined) return unavailable
       candidates.push({
         candidateId: candidate.summary.candidateId,
         name: candidate.summary.name,
@@ -685,9 +716,14 @@ export class DshV2CatalogAdapter<TView extends object> {
     const signal = 'signal' in view && view.signal instanceof AbortSignal ? view.signal : undefined
     const candidates = []
     try {
-      for (const candidate of runtime.candidates) {
-        if (candidate.raw.provider !== 'filesystem') continue
-        const exact = candidate.raw.path === undefined
+      // Ownership discovery is latency-bound, not CPU-bound: one opendir plus one
+      // read per Skill, 146 Skills on this machine, and this runs twice per capture
+      // and twice again for the detailed catalog. Serially that was 5.2 s per pass.
+      const observable = runtime.candidates.filter(candidate => candidate.raw.provider === 'filesystem')
+      const located = await mapWithConcurrency(
+        observable,
+        OWNERSHIP_READ_CONCURRENCY,
+        async (candidate) => candidate.raw.path === undefined
           ? candidate.raw.resourceBase?.kind === 'directory'
             ? await this.#discoverContextOwnershipFile(
                 filesystem,
@@ -706,8 +742,12 @@ export class DshV2CatalogAdapter<TView extends object> {
               signal,
               observeBytes,
               observeCandidateFile,
-            )
-        if (exact === undefined) return unavailable
+            ),
+      )
+      for (let index = 0; index < observable.length; index += 1) {
+        const exact = located[index]
+        const candidate = observable[index]
+        if (exact === undefined || candidate === undefined) return unavailable
         candidates.push({
           candidateId: candidate.summary.candidateId,
           name: candidate.summary.name,

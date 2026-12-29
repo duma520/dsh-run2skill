@@ -7,7 +7,7 @@ function input(): BatchDetectorInput {
   const fixture = createMinimalV2Fixtures()
   return {
     batchId: fixture.sessionBatch.batchId, sessionLifecycleKey: fixture.sessionBatch.sessionLifecycleKey,
-    triggerReasons: ['THRESHOLD'], route: fixture.sessionBatch.routeSnapshot, carry: [],
+    triggerReasons: ['THRESHOLD'], route: fixture.sessionBatch.routeSnapshot, carry: [], knownExperiences: [],
     observations: Array.from({ length: 100 }, (_, index) => ({
       observationId: `obs_${index.toString(16).padStart(64, '0')}`, turnEndSeq: index,
       evidenceDigest: index.toString(16).padStart(64, '0'), completeness: 'COMPLETE',

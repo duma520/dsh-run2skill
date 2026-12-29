@@ -178,7 +178,17 @@ export class SessionQuiescenceCoordinator {
     if (
       cursor === undefined
       || cursor.activeBatchId !== undefined
-      || cursor.observedThroughTurnEndSeq <= batch.data.lastTurnEndSeq
+      // A frozen batch's Turns cannot be rewritten by a Session that simply
+      // keeps talking: everything after lastTurnEndSeq is a fact the batch never
+      // saw, not a refutation of what it saw. So growth (observed >= batch end)
+      // is explicitly *not* a supersede - the readiness this batch earned still
+      // stands and #tryRelease gets to run. Only a cursor that fell *behind* the
+      // batch end means the durable tail no longer contains the window this
+      // Intent was derived from, and only then is discarding the honest answer.
+      // This guard used to fire on growth as well, which buried every readiness
+      // ever produced: the User keeps typing, the cursor moves on, and the
+      // Intent is discarded before release is even attempted.
+      || cursor.observedThroughTurnEndSeq >= batch.data.lastTurnEndSeq
       || cursor.observedThroughTurnEndSeq !== cursor.detectedThroughTurnEndSeq
     ) return false
     const activity = await this.#observe(intent.sessionLifecycleKey)
@@ -243,8 +253,16 @@ export class SessionQuiescenceCoordinator {
     ) return false
     const cursor = this.#cursor(intent.sessionLifecycleKey)
     if (cursor === undefined || cursor.activeBatchId !== undefined) return false
+    // The batch's Turns are immutable once it is frozen, so a Session that kept
+    // talking after the freeze does not contradict anything the batch observed:
+    // those later Turns are simply facts this Intent does not cover. Requiring
+    // the cursor to sit *exactly* on the batch end made release unreachable -
+    // the User keeps typing, the cursor moves on, and every readiness this batch
+    // earned is thrown away by #tryMoveSupersededToAttention. What release
+    // actually needs is that everything up to the cursor has been detected (so
+    // nothing is still unread) and that the tail has stopped moving.
     if (
-      cursor.observedThroughTurnEndSeq !== batch.data.lastTurnEndSeq
+      cursor.observedThroughTurnEndSeq < batch.data.lastTurnEndSeq
       || cursor.observedThroughTurnEndSeq !== cursor.detectedThroughTurnEndSeq
     ) return false
     const explicitImmediate = intent.explicitSave

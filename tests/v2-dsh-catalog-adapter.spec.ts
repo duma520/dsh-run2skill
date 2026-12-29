@@ -228,6 +228,26 @@ describe('DSH v2 Runtime and Pending Catalog adapter', () => {
     await expect(adapter.observeRuntimeCatalog('sl_missing')).resolves.toMatchObject({ complete: false })
   })
 
+  it('accepts a Skill whose description exceeds 2 KiB instead of failing the whole snapshot', async () => {
+    // Regression for BASELINE_RUNTIME_INCOMPLETE: the host imposes no description limit, so
+    // our schema must not invent one. A single wordy Skill used to fail runtimeSnapshotSchema
+    // parsing for every session, which left the pipeline with zero complete baselines.
+    const { domain, fixture } = await seed()
+    const view = { cwd: 'D:\\repo', scope: {}, signal: new AbortController().signal }
+    const wordy = { ...runtimeSkill, description: 'x'.repeat(2623) }
+    const adapter = new DshV2CatalogAdapter(domain, {
+      registry: {
+        snapshot: async () => ({ complete: true, skills: [wordy] }),
+        get: async () => undefined,
+      },
+      resolveView: key => key === fixture.experienceIntent.sessionLifecycleKey ? view : undefined,
+    })
+
+    const observed = await adapter.observeRuntimeCatalog(fixture.experienceIntent.sessionLifecycleKey)
+    expect(observed).toMatchObject({ complete: true })
+    expect(observed.runtimeCatalogDigest).toMatch(/^[a-f0-9]{64}$/u)
+  })
+
   it('uses one exact DSH view and projects the same stable Catalog into both ports', async () => {
     const { domain, fixture, sessionBatch } = await seed()
     const view = { cwd: 'D:\\repo', scope: { id: 'agent' }, signal: new AbortController().signal }
@@ -277,6 +297,56 @@ describe('DSH v2 Runtime and Pending Catalog adapter', () => {
     expect(loaded?.content).toBe('# Existing workflow')
     expect(loaded?.exactSkillBytes).toBe(rawSkill('# Existing workflow'))
     expect(seenViews.every(item => item === view)).toBe(true)
+  })
+
+  it('reads ownership candidates concurrently instead of one Skill at a time', async () => {
+    // Regression guard for the 146-Skill install on this machine: read serially the
+    // ownership pass cost 5.2 s, and capture runs it four times, which is what put
+    // the catalog past its own deadline. The assertion is about *overlap*, not wall
+    // clock, so it does not flake on a slow machine.
+    const { domain, fixture } = await seed()
+    const view = { cwd: 'D:\\repo', scope: { id: 'agent' }, signal: new AbortController().signal }
+    const skillCount = 12
+    const rootPath = 'D:\\repo\\.dsh\\skills'
+    const skillNames = Array.from(
+      { length: skillCount },
+      (_, index) => `bulk-skill-${String(index).padStart(2, '0')}`,
+    )
+    const skills = skillNames.map(name => ({
+      ...runtimeSkill,
+      name,
+      resourceBase: { kind: 'directory' as const, path: `${rootPath}\\${name}` },
+    }))
+    let inFlight = 0
+    let peak = 0
+    const adapter = new DshV2CatalogAdapter(domain, {
+      registry: {
+        snapshot: async () => ({ complete: true, skills }),
+        get: async () => { throw new Error('ownership capture must not call registry.get') },
+      },
+      resolveView: () => view,
+      internalOpenOwnershipDirectory: async function* () {
+        inFlight += 1
+        peak = Math.max(peak, inFlight)
+        try {
+          await new Promise(resolve => setTimeout(resolve, 20))
+          yield { name: 'SKILL.md', kind: 'file' as const }
+        } finally {
+          inFlight -= 1
+        }
+      },
+      // Every bundle directory holds a SKILL.md whose declared name is its own, so
+      // the layout discovery accepts each one exactly once.
+      internalOpenOwnershipFile: (path: string) => {
+        const declared = path.split(/[\\/]/u).at(-2) ?? ''
+        return openText(rawSkill('# Existing workflow', declared))()
+      },
+    })
+
+    const observed = await adapter.observeOwnershipCatalog(fixture.experienceIntent.sessionLifecycleKey)
+    expect(observed.complete).toBe(true)
+    expect(observed.candidates).toHaveLength(skillCount)
+    expect(peak).toBeGreaterThan(1)
   })
 
   it('captures stable exact bodies and path-free target identities for ownership baselines', async () => {

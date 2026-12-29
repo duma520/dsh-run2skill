@@ -21,6 +21,7 @@ import {
 } from '../adapters/dsh-storage/learning-diagnostic-domain.js'
 import { LearningDiagnosticStore } from '../adapters/dsh-storage/learning-diagnostic-store.js'
 import { classifySessionRoot } from '../adapters/dsh-session/observation.js'
+import { mapWithConcurrency } from '../adapters/bounded-concurrency.js'
 import type {
   DshSessionEvent,
   DshSessionHeader,
@@ -41,6 +42,8 @@ import { createRecallTelemetryRpcHandler } from '../adapters/dsh-connection/reca
 import { createModelCatalogRpcHandler } from '../adapters/dsh-connection/model-catalog-rpc.js'
 import { createV2RecentSkillActivityRpcHandler } from '../adapters/dsh-connection/v2-recent-skill-activity-rpc.js'
 import { createV2LearningStatusRpcHandler } from '../adapters/dsh-connection/v2-learning-status-rpc.js'
+import { createV2ConsolidationRpcHandler } from '../adapters/dsh-connection/v2-consolidation-rpc.js'
+import { createV2ProjectSummaryRpcHandler } from '../adapters/dsh-connection/v2-project-summary-rpc.js'
 import { createV2ProposalRpcHandler } from '../adapters/dsh-connection/v2-proposal-rpc.js'
 import { V2CurrentScopeAuthorizer } from '../adapters/dsh-connection/v2-current-scope-authorizer.js'
 import { openRun2skillDomain } from '../adapters/dsh-storage/domain.js'
@@ -58,6 +61,7 @@ import {
   type RecoveryRuntimeFactory,
 } from '../application/capture/recovery-lifecycle.js'
 import { RuntimeNotices } from '../application/capture/runtime-notices.js'
+import { countIntentsV1 } from '../application/detection/project-learning.js'
 import { TurnCaptureProcessor } from '../application/capture/turn-capture-processor.js'
 import { WriteBehindCheckpoint } from '../application/capture/write-behind-checkpoint.js'
 import {
@@ -118,6 +122,7 @@ import { RoutePreferenceStore } from '../adapters/dsh-storage/route-preference-d
 import { routePreferenceToRoutes } from '../domain/retrieval/route-preference.js'
 import { createDetectionRoutesRpcHandler } from '../adapters/dsh-connection/detection-routes-rpc.js'
 import { attachFileLog } from '../adapters/dsh-logging/file-log.js'
+import type { AttachedFileLog } from '../adapters/dsh-logging/file-log.js'
 import { identifyGeneration } from '../adapters/dsh-logging/plugin-generation.js'
 import { projectRuntimeGeneration } from '../adapters/dsh-connection/attention-rpc.js'
 
@@ -171,6 +176,11 @@ function exactAgentFileSystem(agent: Run2skillAgent): unknown {
 interface AgentPreStepPayload {
   readonly agent: Run2skillAgent
   readonly step: number
+  /**
+   * Which Turn this step belongs to. Host increments it per Turn; `step` restarts at 1
+   * inside every Turn, so on its own it cannot tell two Turns apart.
+   */
+  readonly turn: number
 }
 
 interface AgentDisposedPayload {
@@ -198,6 +208,18 @@ export interface Run2skillHostContext extends Run2skillStorageContext {
     actor: { readonly name: 'write' },
   ): void
 }
+
+/**
+ * How many Historical Session logs recovery reads at once.
+ *
+ * Deciding whether a Root Session is dormant means asking "did it ever change its
+ * working directory", which requires reading the log. Those reads share nothing, so
+ * a queue of one only ever waited; on this machine 71 logs / 187 MB took ~7s each.
+ * Four is a deliberate ceiling rather than "all of them": the work is zstd
+ * decompression, which contends for CPU, and unbounded parallel only recovered
+ * 1.68x over serial while spiking memory.
+ */
+const HYDRATE_READ_CONCURRENCY = 4
 
 function candidateKey(candidate: TurnIngressCandidate): string {
   return JSON.stringify([
@@ -723,6 +745,11 @@ class Run2skillV2RuntimeFactory implements RecoveryRuntimeFactory {
     private readonly notices: RuntimeNotices,
     private readonly scopes: ExactAgentScopeRegistry<Run2skillAgent>,
     private readonly retrievalConfig: RetrievalConfig = {},
+    /**
+     * Plugin file log. Optional because the factory is also constructed in
+     * tests that only exercise the runtime assembly.
+     */
+    private readonly log?: AttachedFileLog,
   ) {
     this.#stockConfigurations = new StockSkillRuntimeConfigurationCache<Run2skillAgent>(
       async agent => await resolveStockSkillRuntimeConfiguration(stockPresetMounts, agent, STOCK_PRESET_COMPOSITION_DIGESTS.standard),
@@ -744,7 +771,16 @@ class Run2skillV2RuntimeFactory implements RecoveryRuntimeFactory {
     const presetId = configuration.presetId ?? header.agentPreset
     if (presetId === undefined) throw new Error('V2_SESSION_PRESET_UNAVAILABLE')
     const retained = await acquireStockColdPreset(
-      this.context.agentPresets, stockColdPresetMounts, this.context, presetId,
+      this.context.agentPresets, stockColdPresetMounts, this.context, presetId, undefined,
+      failure => {
+        // Without this the whole four-branch refusal surfaced as one bare code and
+        // a session could loop once a minute for an hour without an answer.
+        this.log?.record('plugin.preset_failure', {
+          sessionId: header.id,
+          presetId,
+          failure,
+        })
+      },
     )
     if (retained === undefined) throw new Error('V2_SESSION_PRESET_GENERATION_UNAVAILABLE')
     try {
@@ -887,10 +923,25 @@ class Run2skillV2RuntimeFactory implements RecoveryRuntimeFactory {
     } catch {
       return
     }
-    for (const { header } of snapshots) {
-      if (classifySessionRoot(header).status !== 'ROOT') continue
-      const log = await new DshSessionGapReader(this.context.sessionPersistence).readFrom(header.id, 0)
-      if (log.status !== 'AVAILABLE' || log.events.some(event => event.type === 'working-directory/change')) continue
+    // Who is dormant is decided by "did this Root Session ever change its working
+    // directory", and the old loop answered that by decompressing, parsing and
+    // then structured-cloning every event of every Root log — 71 files / 187 MB
+    // on this machine, ~7s each, all of it on the startup path and none of it
+    // kept. Two changes make that affordable without weakening the judgement:
+    // the scan no longer clones (the answer is one boolean), and the logs are
+    // read with bounded concurrency instead of one after another.
+    const reader = new DshSessionGapReader(this.context.sessionPersistence)
+    const rootHeaders = snapshots
+      .map(({ header }) => header)
+      .filter((header) => classifySessionRoot(header).status === 'ROOT')
+    const changed = await mapWithConcurrency(
+      rootHeaders,
+      HYDRATE_READ_CONCURRENCY,
+      async (header) => (await reader.changesWorkingDirectory(header.id)) === true,
+    )
+    for (let index = 0; index < rootHeaders.length; index += 1) {
+      const header = rootHeaders[index]
+      if (header === undefined || changed[index] !== false) continue
       try {
         const retained = await acquireStockColdPreset(
           this.context.agentPresets, stockColdPresetMounts, this.context, header.agentPreset,
@@ -1026,6 +1077,33 @@ class Run2skillV2RuntimeFactory implements RecoveryRuntimeFactory {
         onSkillMutation: (target, version) => {
           this.context.emit('fs/observed', target, { kind: 'present', version }, { name: 'write' })
         },
+        // A rejected detector answer used to leave nothing behind but a digest,
+        // so "the model returned the wrong shape" and "the model cited evidence
+        // it may not cite" were indistinguishable after the fact. Log the branch
+        // and a bounded excerpt so the next occurrence is diagnosable without a
+        // rebuild.
+        onInvalidDetectorOutput: diagnosis => {
+          this.log?.record('plugin.detector_invalid_output', {
+            sessionId: diagnosis.sessionLifecycleKey,
+            batchId: diagnosis.batchId,
+            callId: diagnosis.callId,
+            branch: diagnosis.branch,
+            detail: diagnosis.detail,
+            excerpt: diagnosis.excerpt,
+          })
+        },
+        // A detector result the store refused to accept used to be recorded as
+        // the bare code DETECTOR_COMMIT_FAILED. Two live occurrences sat
+        // undiagnosable because "the batch moved under us" and "the store
+        // rejected the write" produce the same code.
+        onDetectorCommitFailure: diagnosis => {
+          this.log?.record('plugin.detector_commit_failed', {
+            sessionId: diagnosis.sessionLifecycleKey,
+            batchId: diagnosis.batchId,
+            attempt: diagnosis.attempt,
+            detail: diagnosis.detail,
+          })
+        },
       })
       await runtime.start()
       const activeRuntime = runtime
@@ -1077,6 +1155,25 @@ function unavailableSummary(lifecycle: RecoveryLifecycle, notices: RuntimeNotice
   })
 }
 
+/**
+ * The `learning` block of the observe summary. It used to be four literal
+ * zeroes, which is why the surface could never show that anything had been
+ * learned; these are the real machine-wide Intent counts.
+ */
+function learningCounts(domain: Run2skillV2Domain): {
+  readonly captured: number
+  readonly analyzing: number
+  readonly learned: number
+  readonly needsAttention: number
+} {
+  const counts = countIntentsV1({
+    intents: domain.table('experience_intents').entries(),
+    observations: domain.table('turn_observations').entries(),
+    batches: domain.table('session_batches').entries(),
+  })
+  return { captured: domain.table('experience_intents').size, ...counts }
+}
+
 function v2Summary(
   domain: Run2skillV2Domain | undefined,
   lifecycle: RecoveryLifecycle,
@@ -1095,7 +1192,7 @@ function v2Summary(
     status,
     capturedCount: domain.table('turn_observations').size,
     blockedCaptureCount: 0,
-    learning: { captured: 0, analyzing: 0, learned: 0, needsAttention: 0 },
+    learning: learningCounts(domain),
     unsaved: {
       completeness: status === 'READY' && notices.unsavedCompletenessKnown() ? 'KNOWN' : 'UNKNOWN',
       knownCount: notices.list().filter(item => item.kind === 'UNSAVED_SIGNAL').length,
@@ -1115,18 +1212,33 @@ export async function apply(context: Run2skillHostContext, config: RetrievalConf
         healthCode: notice.healthCode,
         sessionId: notice.sessionId,
         count: notice.count,
+        ...(notice.detail === undefined ? {} : { detail: notice.detail }),
       })
     },
   })
   const scopes = new ExactAgentScopeRegistry<Run2skillAgent>()
   const scopeDisposers = new WeakMap<Run2skillAgent, () => void>()
   const mutationGate = new HostMutationGate()
-  const factory = new Run2skillV2RuntimeFactory(context, notices, scopes, config)
+  const factory = new Run2skillV2RuntimeFactory(context, notices, scopes, config, log)
   const lifecycle = new RecoveryLifecycle(factory, candidateKey, notices, {
+    // Do not hold plugin load for the whole historical replay. Measured on this
+    // machine: `plugin.apply` -> `plugin.ready` took 10 minutes because every
+    // Session (43 roots, ~250 MB of logs) was replayed inside `await start()`.
+    // The baseline gate awaits `whenIdle()` before it trusts a snapshot, so the
+    // GUI can come up while replay continues, without any baseline being read
+    // half-scanned.
+    blockStartupOnInitialPass: false,
     reportFailure: error => {
       log.record('plugin.recovery_failed', {
         message: error instanceof Error ? error.message : String(error),
       })
+    },
+    // Timestamps per recovery stage. Without them "DSH takes ten minutes to become
+    // usable" and "the V2 runtime was never published" produce the same log: one
+    // `plugin.ready` line and then silence. `recover.ready` is the proof the runtime
+    // exists; its absence names the stage that never returned.
+    onStage: (stage, elapsedMs) => {
+      log.record('plugin.recovery_stage', { stage, elapsedMs })
     },
   })
   const ingress = new SessionCoordinateIngress(
@@ -1178,7 +1290,76 @@ export async function apply(context: Run2skillHostContext, config: RetrievalConf
       ingress.observe(session.header, event)
     }
   })
-  context.on('agent/pre-step', async ({ agent, step }: AgentPreStepPayload, next: () => Promise<unknown>) => {
+  // One probe line per Agent process. The baseline gate below has four silent
+  // predicates and not one of them leaves a trace when it rejects, so a session
+  // can accumulate hundreds of Turns with no baseline and no explanation. Record
+  // the inputs once per Agent instead of guessing which clause failed.
+  const preStepProbed = new Set<string>()
+  // The gate below used to run exactly once, at `step === 1` — which is precisely the
+  // moment the V2 runtime does not exist yet, because the factory only publishes it
+  // after `runtime.start()` resolves. Every Session therefore recorded its one attempt
+  // as NO_RUNTIME and never tried again: 336 Sessions with Turn observations, 0 with a
+  // baseline. Retrying is what makes the gate reachable at all.
+  //
+  // Bounded by wall clock, not by step count. A step budget assumed recovery finishes
+  // inside a handful of steps, but recovery here takes 3-13 minutes (factory open ~2-4
+  // min, gap scan ~4-9 min) while a long Turn burns eight steps in well under a minute.
+  // Whenever recovery outlasted the step budget the gate closed for good: the Session
+  // kept observing Turns with no baseline and no way back. Fifteen minutes covers the
+  // slowest observed recovery with margin; one cheap snapshot read per step costs
+  // nothing next to a Turn that has no baseline at all.
+  const BASELINE_GATE_WINDOW_MS = 15 * 60_000
+  // Keyed by Turn, not by Agent. An Agent survives across Turns on this host — the same
+  // agentId re-enters pre-step at step 1 for every new Turn — so an Agent-keyed Set let
+  // exactly one window per process capture a baseline. Every later Turn then found the
+  // observed cursor already past its window start, so `atPreTurnBoundary` was false and
+  // `complete` could never be true again: 530 batches, 5 complete. Still bounded per Turn
+  // by BASELINE_GATE_WINDOW_MS so a stalled runtime still gives up instead of probing
+  // forever.
+  const baselinePreparedTurn = new WeakMap<Run2skillAgent, number>()
+  // When the gate first saw a usable capture. Measured from there, not from the Agent's
+  // first pre-step: that first attempt is almost always inside recovery, and recovery on
+  // this machine has taken up to 137 minutes (factory open ~2-4 min, historical replay
+  // another 80). A 15-minute window started at the first attempt was therefore already
+  // closed by the time a baseline became obtainable at all, which is why 541 batches
+  // produced 8 complete baselines. The clock now starts the first moment the capture is
+  // READY and caught up.
+  // Both clocks below are per Turn, not per Agent. Keyed per Agent they were really per
+  // process: the first Turn after a restart opened the window and spent it, and every
+  // later Turn — including the ones that carry a human message and produce a READY
+  // detector result — found the window long expired, because the next scheduled Turn
+  // arrives two hours later. That is exactly the split the data shows: every complete
+  // baseline sits on a Turn the detector scored NONE, and every Turn that produced
+  // intents has an incomplete baseline. `baselinePreparedTurn` already guarantees one
+  // capture per Turn, so the window only has to bound a single Turn's probing.
+  interface BaselineGateState {
+    readonly turn: number
+    readonly firstSeenAt: number
+    openedAt: number | undefined
+  }
+  const baselineGateTurn = new WeakMap<Run2skillAgent, BaselineGateState>()
+  // Safety valve for the wait itself, so "start the clock later" cannot degrade into
+  // probing forever on a runtime that never becomes ready. Generous by design: the slowest
+  // recovery on record is 137 minutes, and the gate costs one snapshot read per step.
+  const BASELINE_GATE_MAX_WAIT_MS = 4 * 60 * 60_000
+  // How long the gate may wait for the capture side to settle. The historical replay runs
+  // 13 minutes on this machine and used to be awaited unbounded here, freezing the first
+  // Turn of every Session for that whole span; giving up after a few seconds and retrying
+  // on a later step is the honest trade — a half-scanned snapshot is worse than no snapshot.
+  const BASELINE_GATE_SETTLE_MS = 5_000
+  context.on('agent/pre-step', async ({ agent, step, turn }: AgentPreStepPayload, next: () => Promise<unknown>) => {
+    if (step <= 1 && !preStepProbed.has(agent.id)) {
+      preStepProbed.add(agent.id)
+      const headerId = agent.session.header.id
+      log.record('plugin.pre_step_probe', {
+        agentId: agent.id || '(empty)',
+        headerId: headerId || '(empty)',
+        identityMatch: headerId === agent.id && agent.id.length > 0,
+        accepting,
+        runtimePresent: factory.currentV2Runtime !== undefined,
+        step,
+      })
+    }
     if (accepting && !scopeDisposers.has(agent)) {
       let disposeScope: (() => void) | undefined
       try {
@@ -1209,33 +1390,96 @@ export async function apply(context: Run2skillHostContext, config: RetrievalConf
         })
       }
     }
+    const now = Date.now()
+    const gateTurnState = baselineGateTurn.get(agent)
+    let gate = gateTurnState !== undefined && gateTurnState.turn === turn ? gateTurnState : undefined
+    if (gate === undefined) {
+      gate = { turn, firstSeenAt: now, openedAt: undefined }
+      baselineGateTurn.set(agent, gate)
+    }
+    const gateOpenedAt = gate.openedAt
     if (
       accepting
-      && step === 1
+      && baselinePreparedTurn.get(agent) !== turn
+      && (gateOpenedAt === undefined || now - gateOpenedAt <= BASELINE_GATE_WINDOW_MS)
+      && now - gate.firstSeenAt <= BASELINE_GATE_MAX_WAIT_MS
       && agent.id.length > 0
       && agent.session.header.id === agent.id
     ) {
       try {
         const runtime = factory.currentV2Runtime
-        if (runtime !== undefined) {
-          await ingress.whenDispatched()
-          await lifecycle.whenIdle()
-          const capture = lifecycle.snapshot()
-          if (
-            capture.status !== 'READY'
-            || capture.recoveryLag
-            || capture.catchupNeeded
-            || capture.queueDepth > 0
-          ) throw new Error('V2_CAPTURE_NOT_CAUGHT_UP')
-          const header = agent.session.header
-          await runtime.pipeline.prepareSessionWindow(deriveSessionLifecycleKey({
-            rootSessionId: header.id,
-            sessionCreatedAt: header.createdAt,
-            sessionCwdDigest: deriveSessionCwdDigest(header.cwd),
-          }))
+        if (runtime === undefined) {
+          // Silence here is what let 332 of 334 sessions accumulate Turn
+          // observations with no baseline and no explaining log line: the whole
+          // block simply did nothing. Say so instead — and do NOT give up for
+          // the rest of the Agent, because at step 1 the runtime is not built yet
+          // by construction and a later step will usually find it.
+          log.record('plugin.baseline_skipped', { sessionId: agent.id, reason: 'NO_RUNTIME', step })
+          return await next()
         }
-      } catch {
-        notices.record({ healthCode: 'V2_BASELINE_UNAVAILABLE', sessionId: agent.id })
+        await ingress.whenDispatched()
+        // Read the state before waiting on it. While recovery is still running no amount
+        // of waiting here can make the capture usable, and every pre-step paid the full
+        // settle timeout for nothing — which also slowed the very Turn the gate was
+        // trying to prepare. Only a READY-but-busy capture is worth waiting for.
+        const before = lifecycle.snapshot()
+        const capture = before.status === 'READY'
+          ? (await lifecycle.settleWithin(BASELINE_GATE_SETTLE_MS), lifecycle.snapshot())
+          : before
+        if (
+          capture.status !== 'READY'
+          || capture.recoveryLag
+          || capture.catchupNeeded
+          || capture.queueDepth > 0
+        ) {
+          log.record('plugin.baseline_skipped', {
+            sessionId: agent.id,
+            reason: 'CAPTURE_NOT_CAUGHT_UP',
+            step,
+            status: capture.status,
+            recoveryLag: capture.recoveryLag,
+            catchupNeeded: capture.catchupNeeded,
+            queueDepth: capture.queueDepth,
+          })
+          return await next()
+        }
+        // Start (or keep) the window from the first usable capture. Everything before
+        // this point was recovery, where no amount of retrying could produce a baseline.
+        if (gate.openedAt === undefined) gate.openedAt = Date.now()
+        const header = agent.session.header
+        const lifecycleKey = deriveSessionLifecycleKey({
+          rootSessionId: header.id,
+          sessionCreatedAt: header.createdAt,
+          sessionCwdDigest: deriveSessionCwdDigest(header.cwd),
+        })
+        const prepared = await runtime.pipeline.prepareSessionWindow(lifecycleKey)
+        // `false` means the window was already described (or the cursor is not on
+        // the pre-Turn boundary yet, so a capture now would describe the wrong
+        // moment). Either way nothing was captured, and pinning the Turn as done
+        // would spend the only attempt this Turn had. Leave it unset so the next
+        // step can retry once detection has caught up.
+        if (!prepared) {
+          log.record('plugin.baseline_deferred', { sessionId: agent.id, sessionLifecycleKey: lifecycleKey, step })
+          return await next()
+        }
+        baselinePreparedTurn.set(agent, turn)
+        // Reaching here means the gate opened and the capture completed. Without
+        // this line a successful prepare is indistinguishable from the gate never
+        // running at all — which is exactly the state that hid the bug for days.
+        log.record('plugin.baseline_prepared', { sessionId: agent.id, sessionLifecycleKey: lifecycleKey, step })
+      } catch (error) {
+        // Same trap as the scope catch above: a bare `catch {}` here meant the
+        // only trace of a baseline that never got captured was a health code
+        // saying "unavailable", never why. 332 of 334 sessions on this machine
+        // have Turn observations but no baseline at all, and the log could not
+        // say which of the four gates rejected them.
+        const reason = error instanceof Error ? error.message : String(error)
+        log.record('plugin.baseline_unavailable', {
+          sessionId: agent.id || 'global',
+          error: reason,
+          step,
+        })
+        notices.record({ healthCode: 'V2_BASELINE_UNAVAILABLE', sessionId: agent.id, detail: reason })
       }
     }
     return await next()
@@ -1326,7 +1570,11 @@ export async function apply(context: Run2skillHostContext, config: RetrievalConf
   const v2Rpc = createV2RecentSkillActivityRpcHandler(
     () => factory.currentV2Domain,
     resolveCurrentWorkspace,
-    v2LearningStatusRpc,
+    createV2ConsolidationRpcHandler(
+      () => factory.currentV2Runtime,
+      { runMutation: operation => mutationGate.run(operation) },
+      v2LearningStatusRpc,
+    ),
   )
   const recallTelemetryRpc = createRecallTelemetryRpcHandler(
     () => factory.currentV2Domain,
@@ -1341,14 +1589,43 @@ export async function apply(context: Run2skillHostContext, config: RetrievalConf
     () => factory.routePreference,
     modelCatalogRpc,
   )
+  // Project-level aggregation: how much this project learned and from how many
+  // Sessions. Inserted here rather than folded into `observe-summary` because
+  // that summary is a whole-machine view and cannot answer "this project".
+  const projectSummaryRpc = createV2ProjectSummaryRpcHandler(
+    () => factory.currentV2Domain,
+    { resolveWorkspace: resolveCurrentWorkspace },
+    detectionRoutesRpc,
+  )
   const remoteHandler = createObserveSummaryRpcHandler(
     readSummary,
-    detectionRoutesRpc,
+    projectSummaryRpc,
   )
   new Run2skillRemoteService(context as unknown as Context, remoteHandler)
 
+  // Startup is now non-blocking, so `plugin.ready` can be reported immediately and
+  // the replay time is reported separately when it actually finishes. Without that
+  // split the log could not tell "plugin loaded fast" from "replay still running",
+  // which is exactly what made the 10 minute startup look like dead air.
+  const startupStartedAt = Date.now()
   await lifecycle.start()
-  log.record('plugin.ready', { status: lifecycle.status })
+  log.record('plugin.ready', {
+    status: lifecycle.status,
+    elapsedMs: Date.now() - startupStartedAt,
+  })
+  void lifecycle.whenIdle().then(() => {
+    // snapshot() carries `status` already; spreading it after a literal status would
+    // be overwritten and TS flags the duplicate. One source of truth.
+    log.record('plugin.replay_finished', {
+      elapsedMs: Date.now() - startupStartedAt,
+      ...lifecycle.snapshot(),
+    })
+  }, (error: unknown) => {
+    log.record('plugin.replay_failed', {
+      elapsedMs: Date.now() - startupStartedAt,
+      message: error instanceof Error ? error.message : String(error),
+    })
+  })
   return async () => {
     accepting = false
     log.record('plugin.dispose', {})

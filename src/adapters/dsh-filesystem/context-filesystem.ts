@@ -1,4 +1,17 @@
 import { join } from 'node:path'
+import { mapWithConcurrency } from '../bounded-concurrency.js'
+
+/**
+ * How many direct children of one directory are resolved at a time.
+ *
+ * `listStableContextDirectory` used to await `filesystem.resolve` once per entry
+ * inside a plain `for` loop. That is one round trip per child through the DSH
+ * filesystem port, and this machine's user Skills root holds 147 children, so a
+ * single listing cost seconds while the whole baseline budget is 5 s. The work
+ * is pure latency (nothing to compute), so overlapping it is free; the results
+ * keep their input order, so the digest does not depend on the fan-out.
+ */
+const LIST_ENTRY_CONCURRENCY = 16
 
 export interface DshContextFileSystemTarget {
   readonly targetKey: string
@@ -225,26 +238,29 @@ export async function listStableContextDirectory(
   }
   const observed = await filesystem.listDir(target, options.signal)
   if (!Array.isArray(observed)) throw new DshContextFileSystemObservationError('Invalid context filesystem directory listing')
-  const entries: DshContextFileSystemDirectoryEntry[] = []
-  for (const entry of observed as readonly unknown[]) {
-    if (typeof entry !== 'object' || entry === null
-      || !('name' in entry) || typeof entry.name !== 'string' || !safeEntryName(entry.name)
-      || !('type' in entry) || (entry.type !== 'file' && entry.type !== 'directory' && entry.type !== 'other')
-      || !('target' in entry) || !validTarget(entry.target)
-      || ('version' in entry && entry.version !== undefined && typeof entry.version !== 'string')
-      || ('size' in entry && !validSize(entry.size))) {
-      throw new DshContextFileSystemObservationError('Invalid context filesystem directory entry')
-    }
-    assertContained(filesystem, target, entry.target)
-    const declaredTarget = await filesystem.resolve(join(path, entry.name), {
-      cwd: options.cwd,
-      signal: options.signal,
-    })
-    if (!validTarget(declaredTarget) || declaredTarget.targetKey !== entry.target.targetKey) {
-      throw new DshContextFileSystemObservationError('Context filesystem directory entry identity mismatch')
-    }
-    entries.push(entry as DshContextFileSystemDirectoryEntry)
-  }
+  const entries = await mapWithConcurrency(
+    observed as readonly unknown[],
+    LIST_ENTRY_CONCURRENCY,
+    async (entry) => {
+      if (typeof entry !== 'object' || entry === null
+        || !('name' in entry) || typeof entry.name !== 'string' || !safeEntryName(entry.name)
+        || !('type' in entry) || (entry.type !== 'file' && entry.type !== 'directory' && entry.type !== 'other')
+        || !('target' in entry) || !validTarget(entry.target)
+        || ('version' in entry && entry.version !== undefined && typeof entry.version !== 'string')
+        || ('size' in entry && !validSize(entry.size))) {
+        throw new DshContextFileSystemObservationError('Invalid context filesystem directory entry')
+      }
+      assertContained(filesystem, target, entry.target)
+      const declaredTarget = await filesystem.resolve(join(path, entry.name), {
+        cwd: options.cwd,
+        signal: options.signal,
+      })
+      if (!validTarget(declaredTarget) || declaredTarget.targetKey !== entry.target.targetKey) {
+        throw new DshContextFileSystemObservationError('Context filesystem directory entry identity mismatch')
+      }
+      return entry as DshContextFileSystemDirectoryEntry
+    },
+  )
   const after = await filesystem.stat(target, options.signal)
   const lexicalAfter = await filesystem.lstat(path, { cwd: options.cwd }, options.signal)
   if (!validInfo(after) || !sameInfo(before, after)

@@ -5,6 +5,13 @@ export interface RuntimeNoticeInput {
   readonly sessionId: string
   readonly turnEndSeq?: number
   readonly signalClass?: 'EXPLICIT_SAVE' | 'OTHER_HIGH'
+  /**
+   * Free text explaining this occurrence, mirrored into the plugin log. Health
+   * codes must stay fixed slugs so greps keep working, which means the code
+   * alone can say "capture threw" but never what threw; this carries the rest.
+   * Never used as part of the aggregation key, so it cannot split a notice.
+   */
+  readonly detail?: string
 }
 
 export type RuntimeNoticeKind = 'HEALTH' | 'UNSAVED_SIGNAL'
@@ -74,6 +81,7 @@ export class RuntimeNotices {
           sessionId: input.sessionId,
           ...(input.turnEndSeq === undefined ? {} : { turnEndSeq: input.turnEndSeq }),
           ...(input.signalClass === undefined ? {} : { signalClass: input.signalClass }),
+          ...(input.detail === undefined ? {} : { detail: input.detail }),
           count: 1,
           firstObservedAt: now,
           lastObservedAt: now,
@@ -83,6 +91,9 @@ export class RuntimeNotices {
           ...existing,
           kind: retainedKind,
           ...(input.signalClass === undefined ? {} : { signalClass: input.signalClass }),
+          // Keep the most recent explanation; an aggregating notice is the one
+          // whose count grew, so its newest detail is the relevant one.
+          ...(input.detail === undefined ? {} : { detail: input.detail }),
           count: existing.count + 1,
           lastObservedAt: now,
         })

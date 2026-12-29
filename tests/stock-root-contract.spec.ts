@@ -8,6 +8,7 @@ import {
   STOCK_PRESET_COMPOSITION_DIGESTS,
   StockDshRootContractResolver,
   StockSkillRuntimeConfigurationCache,
+  declaresStockSkillFilesystemRow,
   deriveStockResolutionContractDigest,
   resolveStockSkillRuntimeConfiguration,
   type StockSkillRuntimeConfiguration,
@@ -146,6 +147,48 @@ describe('stock DSH root contract', () => {
     filesystem.state = 2
     filesystem.effectiveConfig = undefined
     await expect(resolveStockSkillRuntimeConfiguration(mounts, agent)).resolves.toBeUndefined()
+  })
+
+  it('finds the plugin inside the shipped preset shape: insert[].config.plugins[]', () => {
+    // 这是本机 app.asar 里 standard.patch.yml 的真实结构（7363 字节，第 42-46 行）：
+    //   - insert:
+    //       - id: preset-standard
+    //         name: '@deepseek-ai/dsh-agent-preset'
+    //         config:
+    //           plugins:
+    //             - id: skill-filesystem
+    //               name: '@deepseek-ai/dsh-skill-filesystem'
+    // 只沿 insert 递归会漏掉它 —— 那正是「结构兜底从没生效、baseline 一直 False」的原因。
+    const shipped = [{
+      insert: [{
+        id: 'preset-standard',
+        name: '@deepseek-ai/dsh-agent-preset',
+        config: {
+          id: 'standard',
+          order: 1,
+          plugins: [
+            { id: 'persona', name: '@deepseek-ai/dsh-persona' },
+            { id: 'skill-filesystem', name: '@deepseek-ai/dsh-skill-filesystem', config: { customSkillDirs: [] } },
+          ],
+        },
+      }],
+    }]
+    expect(declaresStockSkillFilesystemRow({ presetId: 'standard', tree: { root: { data: shipped } } } as never)).toBe(true)
+
+    // 同一形状里把那个插件换掉，就必须拒绝 —— 否则等于对陌生形态放行。
+    const withoutPlugin = [{
+      insert: [{
+        name: '@deepseek-ai/dsh-agent-preset',
+        config: { plugins: [{ id: 'persona', name: '@deepseek-ai/dsh-persona' }] },
+      }],
+    }]
+    expect(declaresStockSkillFilesystemRow({ presetId: 'standard', tree: { root: { data: withoutPlugin } } } as never)).toBe(false)
+
+    // 顶层只是一行 id 别名（没有 name、也没有 config.plugins）不能被当证据。
+    expect(declaresStockSkillFilesystemRow({
+      presetId: 'standard',
+      tree: { root: { data: [{ insert: [{ id: 'skill-filesystem' }] }] } },
+    } as never)).toBe(false)
   })
 
   it('falls back to the structural check when an upstream preset edit breaks the pinned digest', async () => {

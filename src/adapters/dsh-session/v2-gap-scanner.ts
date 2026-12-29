@@ -45,6 +45,25 @@ interface SettledTailScan extends PartialScan {
   readonly revision: string
 }
 
+/**
+ * How often a changed log is re-verified against its committed prefix digest.
+ *
+ * The verification itself is sound — the prefix digest is a rolling chain, so
+ * proving "the first N events are still exactly what I committed" requires
+ * reading those N events. What was not sound was doing it on *every* revision
+ * change. A session that is still running appends an event every few seconds,
+ * so its revision changes constantly, so every scan re-read the whole log from
+ * seq 0 and never caught up with the log it was itself writing. On this machine
+ * that pinned recovery at "never finishes" for a 20 MB session.
+ *
+ * A log rewrite is a catastrophic, once-ever event, so a bounded delay before
+ * noticing it costs nothing real: `assertContiguous` still catches truncation
+ * and holes on every single read, because a torn log cannot produce a
+ * contiguous run starting at the cursor. Only the "prefix was silently
+ * replaced with different bytes of the same length" case waits for this window.
+ */
+export const PREFIX_VALIDATION_INTERVAL_MS = 10 * 60_000
+
 interface SessionRouteCache {
   readonly throughSeq: number
   readonly route?: DshRequestRouteSnapshot
@@ -271,12 +290,37 @@ export class DshV2GapScanner {
   // used to stall recovery for *all* Sessions, so remember it for this process
   // and keep scanning the rest. A repaired log is picked up after a restart.
   readonly #unreadable = new Set<string>()
+  /**
+   * When each Session's committed prefix was last proven intact, and which log
+   * revision that proof covered. Absent means "never proven in this process",
+   * which forces one verification up front.
+   *
+   * The revision is recorded here rather than read back from the cursor because
+   * the cursor's `headerRevision` is advanced by every read — including the
+   * incremental ones that prove nothing. Trusting it would mark an unverified
+   * revision as verified and let a rewrite stay invisible forever.
+   */
+  readonly #prefixValidated = new Map<string, { at: number; revision: string }>()
   // A Session whose turns cannot be projected at all (an event this build has
   // no rule for, a broken turn boundary) behaves like an unreadable log: every
   // retry fails the same way, and letting it abort the batch used to stall
   // recovery for every other Session. Remember it for this process, record the
   // health code once so it reaches the UI and the plugin log, and keep going.
   readonly #unprojectable = new Set<string>()
+  // Where the next batch starts. A batch that runs out of time slice breaks
+  // *after* finishing one root, so whichever root sits first eats the whole
+  // slice every time. When the first root needs a multi-gigabyte decompress and
+  // has no closed Turn yet (the log of the Session that is being used right
+  // now), it alone consumes the slice on every pass and the cursors of every
+  // other Session never advance: the scan spins with the CPU pinned and reports
+  // MORE forever. Rotating the start point guarantees every root gets a turn.
+  #rotation = 0
+  // A batch may end on the time slice before every root has been visited, so a
+  // completed sweep is accumulated across batches. Without this, a batch that
+  // broke on the slice always left "unvisited roots" and returned MORE forever
+  // whenever any Session kept changing between batches — recovery never reached
+  // COMPLETE again.
+  readonly #sweepVisited = new Set<string>()
   readonly #now
   readonly #heapUsed
   readonly #activationFenceTime
@@ -344,25 +388,60 @@ export class DshV2GapScanner {
     for (const key of this.#routeCache.keys()) if (!rootKeys.has(key)) this.#routeCache.delete(key)
     for (const key of this.#unreadable.keys()) if (!rootKeys.has(key)) this.#unreadable.delete(key)
     for (const key of this.#unprojectable.keys()) if (!rootKeys.has(key)) this.#unprojectable.delete(key)
+    for (const key of this.#sweepVisited) if (!rootKeys.has(key)) this.#sweepVisited.delete(key)
 
     let processedSessions = 0
     let processedEvents = 0
     let maxReadFromLatencyMs = 0
     let peakHeapBytes = this.#heapUsed()
     const startedAt = this.#now()
-    let visitedRoots = 0
+    let lastVisited: RootSnapshot | undefined
+    const sessions = GlobalV2Schema.parse(this.domain.global.get()).sessions
 
-    for (const root of roots) {
+    // Start where the previous batch left off so one slow root cannot starve
+    // the rest. Order within the rotation is preserved: this only decides who
+    // goes first, never which Turn is older.
+    const rotated = this.#rotation % Math.max(roots.length, 1)
+    this.#rotation = rotated + 1
+    const ordered = rotated === 0 ? roots : [...roots.slice(rotated), ...roots.slice(0, rotated)]
+
+    for (const root of ordered) {
       if (processedSessions >= GAP_SCAN_MAX_SESSIONS || processedEvents >= GAP_SCAN_MAX_EVENTS) break
       signal?.throwIfAborted()
-      const cursor = GlobalV2Schema.parse(this.domain.global.get()).sessions[root.lifecycleKey]
+      this.#sweepVisited.add(root.lifecycleKey)
+      const cursor = sessions[root.lifecycleKey]
       const unverifiedInitialCursor = isUnverifiedInitialCursor(cursor)
       const fromSeq = cursor === undefined || unverifiedInitialCursor
         ? 0
         : cursor.observedThroughTurnEndSeq + 1
+      // A changed revision is not by itself evidence that the committed prefix
+      // was rewritten — an append changes the revision too. Re-proving the
+      // prefix costs a full read from seq 0, so do it on a timer instead of on
+      // every append; `assertContiguous` below still rejects torn logs on every
+      // read, and the timer still bounds how long a silent rewrite can hide.
+      // Seed the trust anchor from the persisted cursor, but only when the log
+      // still stands at the revision that cursor recorded. That equality is the
+      // proof: nothing has touched the log since the digest was committed. If
+      // the revision already moved, the seed is refused and the verification
+      // runs — which is what keeps a rewrite that lands right after activation
+      // from slipping through the interval.
+      if (
+        this.#prefixValidated.get(root.lifecycleKey) === undefined
+        && cursor?.headerRevision !== undefined
+        && cursor.headerRevision === root.revision
+        && cursor.observedLogPrefixDigest !== undefined
+      ) {
+        this.#prefixValidated.set(root.lifecycleKey, {
+          at: this.#now(), revision: cursor.headerRevision,
+        })
+      }
+      const lastValidation = this.#prefixValidated.get(root.lifecycleKey)
+      const prefixValidationDue = lastValidation === undefined
+        || (lastValidation.revision !== root.revision
+          && this.#now() - lastValidation.at >= PREFIX_VALIDATION_INTERVAL_MS)
       const mustValidatePrefix = cursor !== undefined
         && !unverifiedInitialCursor
-        && cursor.headerRevision !== root.revision
+        && prefixValidationDue
       const readFromSeq = mustValidatePrefix ? 0 : fromSeq
       const settledTail = this.#settledTails.get(root.lifecycleKey)
       if (
@@ -371,15 +450,15 @@ export class DshV2GapScanner {
         && settledTail?.fromSeq === fromSeq
         && settledTail.revision === root.revision
       ) {
-        visitedRoots += 1
+        lastVisited = root
         continue
       }
       if (this.#unreadable.has(root.lifecycleKey)) {
-        visitedRoots += 1
+        lastVisited = root
         continue
       }
       if (this.#unprojectable.has(root.lifecycleKey)) {
-        visitedRoots += 1
+        lastVisited = root
         continue
       }
       const readStartedAt = this.#now()
@@ -403,7 +482,7 @@ export class DshV2GapScanner {
         this.notices.record({ healthCode: 'SESSION_LOG_UNAVAILABLE', sessionId: root.header.id })
         this.#partial.delete(root.lifecycleKey)
         this.#settledTails.delete(root.lifecycleKey)
-        visitedRoots += 1
+        lastVisited = root
         continue
       }
       if (mustValidatePrefix) {
@@ -415,11 +494,15 @@ export class DshV2GapScanner {
             maxReadFromLatencyMs, peakHeapBytes, 'SESSION_LOG_ROLLBACK',
           )
         }
+        // The prefix still matches, so the log grew rather than changed. Record
+        // the proof — and the revision it covered — so the next appends take the
+        // cheap incremental path instead of re-reading everything again.
+        this.#prefixValidated.set(root.lifecycleKey, { at: this.#now(), revision: root.revision })
       }
       const scanEvents = mustValidatePrefix
         ? read.events.filter(event => event.seq >= fromSeq)
         : read.events
-      visitedRoots += 1
+      lastVisited = root
       if (scanEvents.length === 0) {
         this.#partial.delete(root.lifecycleKey)
         this.#settledTails.delete(root.lifecycleKey)
@@ -537,7 +620,7 @@ export class DshV2GapScanner {
       if (skipRoot) {
         this.#partial.delete(root.lifecycleKey)
         this.#settledTails.delete(root.lifecycleKey)
-        visitedRoots += 1
+        lastVisited = root
         continue
       }
 
@@ -561,9 +644,11 @@ export class DshV2GapScanner {
     }
 
     const partial = [...this.#partial.entries()].sort(([left], [right]) => left.localeCompare(right))[0]
-    const hasUnvisitedRoots = visitedRoots < roots.length
+    const hasUnvisitedRoots = this.#sweepVisited.size < roots.length
     if (partial !== undefined || hasUnvisitedRoots) {
-      const [key, progress] = partial ?? [roots.at(-1)?.lifecycleKey ?? 'global', { fromSeq: 0, inspectedEvents: 0 }]
+      // The next batch starts where this one stopped, so the relay point has to
+      // follow the rotated order rather than the fixed root list.
+      const [key, progress] = partial ?? [lastVisited?.lifecycleKey ?? 'global', { fromSeq: 0, inspectedEvents: 0 }]
       return {
         status: 'MORE',
         cursor: { lifecycleKey: key, nextSeq: progress.fromSeq + progress.inspectedEvents },
@@ -573,6 +658,7 @@ export class DshV2GapScanner {
         peakHeapBytes,
       }
     }
+    this.#sweepVisited.clear()
     return this.#result(
       'COMPLETE', processedSessions, processedEvents,
       maxReadFromLatencyMs, peakHeapBytes,
@@ -602,6 +688,14 @@ export class DshV2GapScanner {
         )
       }
       if (digest === undefined) return { value: undefined }
+      if (
+        cursor.headerRevision === root.revision
+        && cursor.observedLogPrefixDigest === digest
+      ) {
+        // Nothing changed: rewriting the whole global (tens of MB) on every
+        // append of an active Session only burns I/O and invites EPERM.
+        return { value: undefined }
+      }
       return {
         value: undefined,
         global: {

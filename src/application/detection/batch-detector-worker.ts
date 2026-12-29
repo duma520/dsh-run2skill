@@ -3,6 +3,7 @@ import { Run2skillV2GlobalStore } from '../../adapters/dsh-storage/v2-global-sto
 import type { Run2skillV2Domain } from '../../adapters/dsh-storage/v2-types.js'
 import { canonicalJson } from '../../domain/learn/identity.js'
 import { sha256Utf8 } from '../../domain/observe/hashing.js'
+import { collectKnownExperiencesV1, type KnownExperienceV1 } from './known-experiences.js'
 import {
   ExperienceIntentV2Schema,
   SessionBatchV2Schema,
@@ -12,6 +13,7 @@ import {
   RUN2SKILL_V2_LIMITS,
   selectBoundedEvidenceRefsV2,
   type ExperienceIntentV2,
+  type GlobalV2,
   type SessionBatchV2,
   type TurnObservationV2,
 } from '../../domain/v2/index.js'
@@ -44,6 +46,28 @@ const detectorOutputSchema = z.discriminatedUnion('result', [
 
 export type BatchDetectorOutput = z.infer<typeof detectorOutputSchema>
 
+/**
+ * Failures that describe the wire, not the batch.
+ *
+ * Every one of these was observed on a live install and each one killed a batch
+ * that could never be retried: NEEDS_ATTENTION is terminal, and a batch's single
+ * complete pre-Turn baseline is not something the next Turn can reproduce. A
+ * provider that drops a stream once has not told us anything about the Turn it
+ * was reading, so the honest response is to ask again - and only then give up.
+ *
+ * Deliberately absent: MODEL_OUTPUT_TRUNCATED / MODEL_OUTPUT_LIMIT_EXCEEDED
+ * (asking again yields the same over-long answer), MODEL_ABORTED (we aborted
+ * it), MODEL_TERMINAL_INVALID and INPUT_BUDGET_EXCEEDED (decided by the input,
+ * not by the connection).
+ */
+const detectorRetryableFailureCodes = new Set([
+  'MODEL_STREAM_FAILED',
+  'MODEL_TIMEOUT',
+])
+
+/** One retry: enough to survive a blip, few enough not to stall the queue. */
+const DETECTOR_MAX_ATTEMPTS = 2
+
 const detectorModelFailureCodes = new Set([
   'INPUT_BUDGET_EXCEEDED',
   'MODEL_ABORTED',
@@ -63,6 +87,18 @@ function detectorModelFailureCode(error: unknown): string {
     return 'MODEL_CALL_FAILED'
   }
   return error.code
+}
+
+/**
+ * Back off briefly before asking the provider again.
+ *
+ * Short on purpose: the retry exists to survive a dropped connection, not to
+ * wait out a provider incident. A batch stuck behind this call blocks the only
+ * detector slot, so a long sleep would convert one failed batch into a stalled
+ * queue.
+ */
+async function sleepBeforeDetectorRetry(attempt: number): Promise<void> {
+  await new Promise<void>(resolve => { setTimeout(resolve, attempt * 2_000) })
 }
 
 function normalizeDetectorEvidenceDigests(
@@ -149,12 +185,32 @@ export interface BatchDetectorInput {
     readonly toolOutcomeSummary: TurnObservationV2['toolOutcomeSummary']
     readonly completeness: TurnObservationV2['completeness']
     readonly evidenceDigest: string
+    /**
+     * Earlier Turns pulled back in solely to explain a carry item. They are not
+     * part of this batch's window and cannot be the only citation of a READY
+     * Intent (the worker rejects that as INVALID_DETECTOR_OUTPUT). Flagged so
+     * the model can tell context from new evidence instead of guessing.
+     */
+    readonly restoredFromCarry?: boolean
   }[]
   readonly carry: Readonly<NonNullable<ReturnType<Run2skillV2Domain['global']['get']>['sessions'][string]>['openExperienceCarry']>
+  /**
+   * What this project - and, for patterns independently learned elsewhere, the
+   * wider installation - has already turned into reusable experience. Present so
+   * one narrow Session batch can be judged with the whole project in view. It is
+   * context, never evidence: every citation still has to come from
+   * `observations[].evidenceDigest`.
+   */
+  readonly knownExperiences: readonly KnownExperienceV1[]
 }
 
 export interface BatchDetectorClient {
   projectInput?(input: BatchDetectorInput): BatchDetectorInput
+  /**
+   * Whether the frozen route's provider still has a registered adapter.
+   * Optional so lightweight test doubles keep working; absent means usable.
+   */
+  isRouteAvailable?(route: { readonly provider: string; readonly model: string }): boolean
   detect(input: BatchDetectorInput): Promise<unknown>
 }
 
@@ -162,6 +218,49 @@ export interface BatchDetectorWorkerOptions {
   readonly client: BatchDetectorClient
   readonly permitBatch?: (batch: SessionBatchV2) => boolean
   readonly now?: () => number
+  /**
+   * Called when a model answer is rejected as INVALID_DETECTOR_OUTPUT, with the
+   * failing branch named and a bounded excerpt of what the model actually said.
+   * Without it the stored batch keeps only a digest of the rejected answer, so
+   * "the model returned the wrong shape" and "the model cited evidence it was
+   * not allowed to cite" are indistinguishable after the fact - which is what
+   * made the 33 historical occurrences of this code undiagnosable.
+   */
+  readonly onInvalidOutput?: (diagnosis: InvalidDetectorOutputDiagnosis) => void
+  /**
+   * Called when writing a detector result back to the store throws.
+   *
+   * Both occurrences of DETECTOR_COMMIT_FAILED on a live install stored the
+   * bare code and nothing else, so "the batch moved under us" and "the store
+   * rejected the write" looked identical for weeks. The failure code has to
+   * stay a stable enum, so the cause goes here instead of into it.
+   */
+  readonly onCommitFailed?: (diagnosis: DetectorCommitFailure) => void
+  /**
+   * How long to wait before retrying a provider that dropped the connection.
+   * Injectable so a test can assert the retry happened without sleeping.
+   */
+  readonly retrySleep?: (attempt: number) => Promise<void>
+}
+
+export interface DetectorCommitFailure {
+  readonly batchId: string
+  readonly sessionLifecycleKey: string
+  /** What was being written when the store refused it. */
+  readonly attempt: 'NONE' | 'OUTPUT'
+  readonly detail: string
+}
+
+export interface InvalidDetectorOutputDiagnosis {
+  readonly batchId: string
+  readonly sessionLifecycleKey: string
+  readonly callId: string
+  /** Which guard rejected the answer. */
+  readonly branch: 'SHAPE' | 'EVIDENCE'
+  /** Zod issue path + message for SHAPE, or the offending digests for EVIDENCE. */
+  readonly detail: string
+  /** Bounded, single-line excerpt of the model answer. */
+  readonly excerpt: string
 }
 
 interface ClaimedBatch {
@@ -185,6 +284,9 @@ export class BatchDetectorWorker {
   readonly #client
   readonly #permitBatch
   readonly #now
+  readonly #onInvalidOutput
+  readonly #onCommitFailed
+  readonly #retrySleep
 
   constructor(domain: Run2skillV2Domain, options: BatchDetectorWorkerOptions) {
     this.#global = Run2skillV2GlobalStore.for(domain)
@@ -194,6 +296,9 @@ export class BatchDetectorWorker {
     this.#client = options.client
     this.#permitBatch = options.permitBatch ?? (() => true)
     this.#now = options.now ?? Date.now
+    this.#onInvalidOutput = options.onInvalidOutput
+    this.#onCommitFailed = options.onCommitFailed
+    this.#retrySleep = options.retrySleep ?? sleepBeforeDetectorRetry
   }
 
   async runOnce(): Promise<'IDLE' | 'PROCESSED'> {
@@ -209,11 +314,27 @@ export class BatchDetectorWorker {
       return 'PROCESSED'
     }
     let raw: unknown
-    try {
-      raw = await this.#client.detect(claimed.input)
-    } catch (error) {
-      await this.#commitAttention(claimed, 'FAILED', detectorModelFailureCode(error))
-      return 'PROCESSED'
+    let attempt = 0
+    for (;;) {
+      attempt += 1
+      try {
+        raw = await this.#client.detect(claimed.input)
+        break
+      } catch (error) {
+        const code = detectorModelFailureCode(error)
+        // A dropped stream or a timeout says nothing about the Turn that was
+        // being read, and NEEDS_ATTENTION is terminal, so a single blip used to
+        // destroy a batch whose complete pre-Turn baseline can never be
+        // recreated. Retry once for the codes that describe the wire.
+        if (detectorRetryableFailureCodes.has(code) && attempt < DETECTOR_MAX_ATTEMPTS) {
+          try {
+            await this.#retrySleep(attempt)
+          } catch {}
+          continue
+        }
+        await this.#commitAttention(claimed, 'FAILED', code)
+        return 'PROCESSED'
+      }
     }
     const outputDigest = this.#outputDigest(raw)
     const parsed = detectorOutputSchema.safeParse(normalizeDetectorOutput(raw, claimed.input.observations))
@@ -223,21 +344,36 @@ export class BatchDetectorWorker {
       // to evidence that does not exist, so this is "nothing to learn here", not
       // "the model misbehaved". Recording it as a NONE result stops the batch from
       // asking the User to look at something they cannot act on.
-      const citable = claimed.input.observations.some(item => item.directUserEvidence.length > 0)
+      // `claimed.input.observations` is not "this window": carry restoration
+      // prepends earlier Turns that this batch did not observe. Judging
+      // citability from it asked "does any Turn anywhere carry User text",
+      // which is not the question the evidence rule answers. On a window of
+      // tool-only Turns the restored one made the batch look citable, so the
+      // model's READY answer — which can only cite what it was shown — was
+      // rejected as INVALID_DETECTOR_OUTPUT and the batch parked in
+      // NEEDS_ATTENTION forever. Ask the manifest instead: it lists exactly
+      // the Turns this batch owns.
+      const manifestSeqs = new Set(claimed.batch.observationManifest.map(item => item.turnEndSeq))
+      const citable = claimed.input.observations.some(item => (
+        item.directUserEvidence.length > 0 && manifestSeqs.has(item.turnEndSeq)
+      ))
       if (citable) {
+        this.#reportInvalidOutput(claimed, parsed, raw)
         await this.#commitAttention(claimed, 'SUCCEEDED', 'INVALID_DETECTOR_OUTPUT', outputDigest)
         return 'PROCESSED'
       }
       try {
         await this.#commitOutput(claimed, { result: 'NONE' }, outputDigest)
-      } catch {
+      } catch (error) {
+        this.#reportCommitFailure(claimed, 'NONE', error)
         await this.#commitAttention(claimed, 'SUCCEEDED', 'DETECTOR_COMMIT_FAILED', outputDigest)
       }
       return 'PROCESSED'
     }
     try {
       await this.#commitOutput(claimed, parsed.data, outputDigest)
-    } catch {
+    } catch (error) {
+      this.#reportCommitFailure(claimed, 'OUTPUT', error)
       const current = this.#batches.get(claimed.batch.batchId)
       if (current !== undefined && current.state !== 'DETECTION_CLAIMED') await this.#advanceCursor(current)
       else await this.#commitAttention(claimed, 'SUCCEEDED', 'DETECTOR_COMMIT_FAILED', outputDigest)
@@ -253,10 +389,11 @@ export class BatchDetectorWorker {
         || left.lastTurnEndSeq - right.lastTurnEndSeq
         || left.batchId.localeCompare(right.batchId)
       ))
+    const advances: SessionBatchV2[] = []
     for (const batch of batches) {
       if (batch.state === 'DETECTION_CLAIMED') {
         const call = batch.detector.calls[0]!
-        await this.#batches.update(batch.batchId, current => SessionBatchV2Schema.parse({
+        const updated = await this.#batches.update(batch.batchId, current => SessionBatchV2Schema.parse({
           ...current,
           revision: current.revision + 1,
           detector: {
@@ -271,13 +408,26 @@ export class BatchDetectorWorker {
           updatedAt: this.#isoNow(),
         }))
         await this.#discardStagedIntents(batch.batchId)
-        await this.#advanceCursor(this.#batches.get(batch.batchId)!)
+        advances.push(updated)
       } else if (['COMMITTED_NONE', 'COMMITTED_DEFER', 'COMMITTED_READY', 'NEEDS_ATTENTION'].includes(batch.state)) {
         if (batch.state === 'COMMITTED_READY') await this.#repairReadyIntents(batch)
         else await this.#discardStagedIntents(batch.batchId)
-        await this.#advanceCursor(batch)
+        advances.push(batch)
       }
     }
+    if (advances.length === 0) return
+    // All cursor advances of a recovery pass share one global read/write: one
+    // full store commit instead of one per terminal batch. Hundreds of batches
+    // used to mean hundreds of whole-store rewrites while every other Session's
+    // work waited on the same global lock.
+    await this.#global.runExclusive(async global => {
+      let next = global
+      for (const batch of advances) {
+        const advanced = this.#applyCursorAdvance(next, batch)
+        if (advanced !== undefined) next = advanced
+      }
+      return next === global ? { value: undefined } : { value: undefined, global: next }
+    })
   }
 
   #claimNext(): Promise<ClaimedBatch | RejectedBatch | undefined> {
@@ -330,6 +480,7 @@ export class BatchDetectorWorker {
           && item.turnEndSeq < batch.firstTurnEndSeq)
         .sort((a, b) => b.turnEndSeq - a.turnEndSeq).slice(0, 16)
         .map(item => TurnObservationV2Schema.parse(item))
+      const restoredIds = new Set(restored.map(item => item.observationId))
       observations = [...restored.reverse(), ...observations]
       const boundedEvidence = selectBoundedEvidenceRefsV2(observations.flatMap(item => (
         item.directUserEvidence.map(evidence => ({
@@ -343,6 +494,11 @@ export class BatchDetectorWorker {
         existing.push(evidence)
         evidenceByObservation.set(evidence.observationId, existing)
       }
+      // Which project is this batch? Its own Turns carry the binding, so no
+      // extra lookup is needed.
+      const projectBinding = observations
+        .map(item => item.scopeBinding)
+        .find(binding => binding.status === 'PROJECT')
       const rawInput: BatchDetectorInput = {
         batchId: batch.batchId,
         sessionLifecycleKey: batch.sessionLifecycleKey,
@@ -359,8 +515,19 @@ export class BatchDetectorWorker {
           toolOutcomeSummary: item.toolOutcomeSummary,
           completeness: item.completeness,
           evidenceDigest: item.evidenceDigest,
+          ...(restoredIds.has(item.observationId) ? { restoredFromCarry: true } : {}),
         })),
         carry: cursor.openExperienceCarry,
+        knownExperiences: collectKnownExperiencesV1({
+          intents: this.#intents.entries(),
+          // Point lookup, not a full scan: only the observations an Intent cites
+          // are parsed, so this stays cheap next to the batch's own reads.
+          readObservation: observationId => this.#observations.get(observationId),
+          parseIntent: value => ExperienceIntentV2Schema.parse(value),
+          parseObservation: value => TurnObservationV2Schema.parse(value),
+          sessionLifecycleKey: batch.sessionLifecycleKey,
+          currentWorkspaceId: projectBinding?.status === 'PROJECT' ? projectBinding.workspaceId : undefined,
+        }),
       }
       let input = rawInput
       let projectionFailureCode: string | undefined
@@ -368,6 +535,47 @@ export class BatchDetectorWorker {
         input = this.#client.projectInput?.(rawInput) ?? rawInput
       } catch (error) {
         projectionFailureCode = detectorModelFailureCode(error)
+      }
+      // A FROZEN batch can outlive the provider adapter its route was frozen
+      // against (for example after a profile switched model providers). Calling
+      // that route then burns a full model-call timeout and records
+      // MODEL_STREAM_FAILED, which misleads every later diagnosis. Park the
+      // batch as the explicit route-unavailable attention instead - the same
+      // terminal shape the coordinator writes when capture finds no route.
+      const routeUsable = batch.routeSnapshot.failureCode !== undefined
+        || this.#client.isRouteAvailable?.({
+          provider: batch.routeSnapshot.provider,
+          model: batch.routeSnapshot.model,
+        }) !== false
+      if (!routeUsable) {
+        const unavailable = await this.#batches.update(batch.batchId, currentBatch => {
+          if (currentBatch.state !== 'FROZEN') throw new Error('Batch was concurrently claimed')
+          return SessionBatchV2Schema.parse({
+            ...currentBatch,
+            revision: currentBatch.revision + 1,
+            routeSnapshot: {
+              provider: 'unavailable',
+              model: 'unavailable',
+              policyVersion: 'route-unavailable-v1',
+              maxInputBytes: 1,
+              maxOutputBytes: 1,
+              failureCode: 'ROUTE_UNAVAILABLE',
+            },
+            detector: {
+              result: 'NEEDS_ATTENTION',
+              failureCode: 'ROUTE_UNAVAILABLE',
+              calls: [],
+              intentIds: [],
+              ...(cursor.openExperienceCarry.length === 0
+                ? {}
+                : { carryDigest: sha256Utf8(canonicalJson(cursor.openExperienceCarry)) }),
+              carry: cursor.openExperienceCarry,
+            },
+            state: 'NEEDS_ATTENTION',
+            updatedAt: this.#isoNow(),
+          })
+        })
+        return { value: { rejectedBatch: unavailable } }
       }
       const inputDigest = sha256Utf8(canonicalJson(input))
       const callId = `call_${sha256Utf8(canonicalJson({
@@ -433,24 +641,38 @@ export class BatchDetectorWorker {
       }
       state = 'COMMITTED_READY'
     } else if (output.result === 'DEFER') {
-      carry = output.carry.map(item => {
+      carry = output.carry.flatMap(item => {
         const evidenceDigests = [...new Set(item.evidenceDigests)].sort()
         const prior = claimed.input.carry.find(existing => (
           existing.behaviorSignatureDraft === item.behaviorSignatureDraft
           || existing.evidenceDigests.some(digest => evidenceDigests.includes(digest))
         ))
-        if (prior?.remainingBatches === 0) throw new Error('Deferred carry lifetime is exhausted')
-        return {
+        // An item whose two extra batches are spent has to become an Intent or be
+        // dropped - the model is told exactly that. But a model that simply hands
+        // it back (or re-phrases it, so the evidence match keeps finding it) must
+        // not be able to wedge the Session: throwing here sent the whole batch to
+        // NEEDS_ATTENTION, which is terminal, while the expired item stayed on the
+        // cursor. The next batch then failed the same way, and the Session could
+        // never produce anything again. Dropping it spends the lifetime as
+        // designed: "not learned" is a real outcome, "stuck forever" is not.
+        if (prior?.remainingBatches === 0) return []
+        return [{
           ...item,
           evidenceDigests,
           remainingBatches: prior === undefined ? 2 as const : (prior.remainingBatches - 1) as 0 | 1,
-        }
+        }]
       })
-      state = 'COMMITTED_DEFER'
+      state = carry.length === 0 ? 'COMMITTED_NONE' : 'COMMITTED_DEFER'
     } else {
       state = 'COMMITTED_NONE'
     }
-    const result = output.result
+    // Derived from `state`, not copied from the model's answer: dropping every
+    // expired carry item turns a DEFER into a COMMITTED_NONE, and the batch
+    // schema requires the recorded result to describe the state it actually
+    // reached.
+    const result = state === 'COMMITTED_READY' ? 'READY' as const
+      : state === 'COMMITTED_DEFER' ? 'DEFER' as const
+        : 'NONE' as const
     const terminal = await this.#batches.update(claimed.batch.batchId, current => {
       this.#assertClaim(current, claimed)
       return SessionBatchV2Schema.parse({
@@ -565,16 +787,32 @@ export class BatchDetectorWorker {
   }
 
   #evidenceIsBound(output: BatchDetectorOutput, claimed: ClaimedBatch): boolean {
+    return this.#evidenceViolation(output, claimed) === undefined
+  }
+
+  /**
+   * Names the first reason the answer's evidence cannot be bound, or undefined
+   * when it binds. Kept separate from the boolean gate so a rejection can say
+   * *which* digest was refused instead of only that something was - the stored
+   * batch has room for a code, not for an explanation.
+   */
+  #evidenceViolation(output: BatchDetectorOutput, claimed: ClaimedBatch): string | undefined {
     const unique = this.#uniqueEvidenceDigests(claimed.batch.sessionLifecycleKey)
     const supplied = claimed.input.observations.filter(item => item.directUserEvidence.length > 0 && unique.has(item.evidenceDigest))
       .map(item => item.evidenceDigest)
     const current = new Set(claimed.batch.observationManifest.filter(item => supplied.includes(item.evidenceDigest)).map(item => item.evidenceDigest))
     const allowed = new Set(output.result === 'READY' ? supplied : [...supplied, ...claimed.input.carry.flatMap(item => item.evidenceDigests)])
     const groups = output.result === 'READY' ? output.intents : output.result === 'DEFER' ? output.carry : []
-    return groups.every(group => (
-      group.evidenceDigests.every(digest => allowed.has(digest))
-      && (output.result !== 'READY' || group.evidenceDigests.some(digest => current.has(digest)))
-    ))
+    for (const group of groups) {
+      const foreign = group.evidenceDigests.filter(digest => !allowed.has(digest))
+      if (foreign.length > 0) {
+        return `cited ${foreign.length}/${group.evidenceDigests.length} digest(s) outside allowed: ${foreign.map(digest => digest.slice(0, 12)).join(',')}`
+      }
+      if (output.result === 'READY' && !group.evidenceDigests.some(digest => current.has(digest))) {
+        return 'READY cited only carry-processed evidence, none from this window'
+      }
+    }
+    return undefined
   }
 
   #uniqueEvidenceDigests(sessionLifecycleKey: string): Set<string> {
@@ -590,37 +828,48 @@ export class BatchDetectorWorker {
 
   async #advanceCursor(batch: SessionBatchV2): Promise<void> {
     await this.#global.runExclusive(async global => {
-      const cursor = global.sessions[batch.sessionLifecycleKey]
-      if (cursor === undefined) throw new Error('Terminal batch has no Session cursor')
-      if (batch.lastTurnEndSeq <= cursor.detectedThroughTurnEndSeq) return { value: undefined }
-      if (cursor.activeBatchId !== undefined && cursor.activeBatchId !== batch.batchId) {
-        throw new Error('Terminal batch conflicts with another active batch')
-      }
-      const { activeBatchId: _activeBatchId, ...rest } = cursor
-      const advances = batch.lastTurnEndSeq >= cursor.detectedThroughTurnEndSeq
-      const nextCarry = !advances
-        ? cursor.openExperienceCarry
-        : batch.detector.result === 'DEFER'
-          ? batch.detector.carry
-          : ['NONE', 'READY'].includes(batch.detector.result)
-            ? []
-            : cursor.openExperienceCarry
-      return {
-        value: undefined,
-        global: {
-          ...global,
-          sessions: {
-            ...global.sessions,
-            [batch.sessionLifecycleKey]: {
-              ...rest,
-              detectedThroughTurnEndSeq: Math.max(cursor.detectedThroughTurnEndSeq, batch.lastTurnEndSeq),
-              openExperienceCarry: nextCarry,
-              updatedAt: this.#isoNow(),
-            },
-          },
-        },
-      }
+      const advanced = this.#applyCursorAdvance(global, batch)
+      return advanced === undefined ? { value: undefined } : { value: undefined, global: advanced }
     })
+  }
+
+  #applyCursorAdvance(global: GlobalV2, batch: SessionBatchV2): GlobalV2 | undefined {
+    const cursor = global.sessions[batch.sessionLifecycleKey]
+    if (cursor === undefined) throw new Error('Terminal batch has no Session cursor')
+    const ownsActiveSlot = cursor.activeBatchId === batch.batchId
+    // A retroactively reopened batch is claimed and committed after the
+    // durable cursor already passed its range, so `detectedThroughTurnEndSeq`
+    // equals (or exceeds) `lastTurnEndSeq`. It still has to release the active
+    // slot it was handed when reopened; skipping here would leave the Session
+    // pointing at a terminal batch and freeze every later Turn behind it.
+    // Only a replayed terminal batch that no longer owns the slot is a no-op.
+    if (!ownsActiveSlot && batch.lastTurnEndSeq <= cursor.detectedThroughTurnEndSeq) {
+      return undefined
+    }
+    if (cursor.activeBatchId !== undefined && !ownsActiveSlot) {
+      throw new Error('Terminal batch conflicts with another active batch')
+    }
+    const { activeBatchId: _activeBatchId, ...rest } = cursor
+    const advances = batch.lastTurnEndSeq >= cursor.detectedThroughTurnEndSeq
+    const nextCarry = !advances
+      ? cursor.openExperienceCarry
+      : batch.detector.result === 'DEFER'
+        ? batch.detector.carry
+        : ['NONE', 'READY'].includes(batch.detector.result)
+          ? []
+          : cursor.openExperienceCarry
+    return {
+      ...global,
+      sessions: {
+        ...global.sessions,
+        [batch.sessionLifecycleKey]: {
+          ...rest,
+          detectedThroughTurnEndSeq: Math.max(cursor.detectedThroughTurnEndSeq, batch.lastTurnEndSeq),
+          openExperienceCarry: nextCarry,
+          updatedAt: this.#isoNow(),
+        },
+      },
+    }
   }
 
   #assertClaim(batch: SessionBatchV2, claimed: ClaimedBatch): void {
@@ -671,5 +920,77 @@ export class BatchDetectorWorker {
     } catch {
       return sha256Utf8('[UNSERIALIZABLE_DETECTOR_OUTPUT]')
     }
+  }
+
+  /**
+   * Hands the rejected answer to the diagnostic sink. Never throws and never
+   * blocks the batch: a batch that failed must still fail the same way whether
+   * or not anyone is listening, so an observer error is swallowed here.
+   */
+  /**
+   * Names why a detector result could not be written back.
+   *
+   * Observation only: a reporter that throws must not change which branch is
+   * taken, because the batch has already been claimed and the answer is gone.
+   */
+  #reportCommitFailure(claimed: ClaimedBatch, attempt: DetectorCommitFailure['attempt'], error: unknown): void {
+    const observer = this.#onCommitFailed
+    if (observer === undefined) return
+    try {
+      observer({
+        batchId: claimed.batch.batchId,
+        sessionLifecycleKey: claimed.batch.sessionLifecycleKey,
+        attempt,
+        detail: error instanceof Error ? error.message : String(error),
+      })
+    } catch {}
+  }
+
+  #reportInvalidOutput(
+    claimed: ClaimedBatch,
+    parsed: ReturnType<typeof detectorOutputSchema.safeParse>,
+    raw: unknown,
+  ): void {
+    const observer = this.#onInvalidOutput
+    if (observer === undefined) return
+    try {
+      let branch: InvalidDetectorOutputDiagnosis['branch'] = 'EVIDENCE'
+      let detail = 'answer did not match either known shape'
+      if (!parsed.success) {
+        branch = 'SHAPE'
+        const issue = parsed.error.issues[0]
+        detail = issue === undefined
+          ? 'schema rejected the answer with no issue recorded'
+          : `${issue.path.join('.') || '<root>'}: ${issue.message}`
+      } else {
+        detail = this.#evidenceViolation(parsed.data, claimed) ?? 'evidence binding rejected the answer'
+      }
+      observer({
+        batchId: claimed.batch.batchId,
+        sessionLifecycleKey: claimed.batch.sessionLifecycleKey,
+        callId: claimed.callId,
+        branch,
+        detail,
+        excerpt: this.#outputExcerpt(raw),
+      })
+    } catch {
+      // Observation must never change whether the batch is rejected.
+    }
+  }
+
+  /**
+   * A short single-line view of what the model said. Bounded because a wrong
+   * answer can be arbitrarily large, and flattened because a log line that
+   * contains newlines cannot be grepped reliably.
+   */
+  #outputExcerpt(raw: unknown): string {
+    let text: string
+    try {
+      const serialized = canonicalJson(raw)
+      text = typeof serialized === 'string' ? serialized : String(raw)
+    } catch {
+      return String(raw).slice(0, 200)
+    }
+    return text.replace(/\s+/gu, ' ').slice(0, 400)
   }
 }

@@ -60,12 +60,12 @@ export class SessionBatchScheduler {
     }
   }
 
-  async prepareSessionWindow(sessionLifecycleKey: string): Promise<void> {
+  async prepareSessionWindow(sessionLifecycleKey: string): Promise<boolean> {
     if (this.#disposed) throw new Error('SessionBatchScheduler is disposed')
     if (!this.#started) await this.start()
-    await this.#enqueue(async () => {
-      await this.#coordinator.prepareSessionWindow(sessionLifecycleKey)
-    })
+    return await this.#enqueue(async () => (
+      this.#coordinator.prepareSessionWindow(sessionLifecycleKey)
+    ))
   }
 
   async observe(observation: TurnObservationV2): Promise<void> {

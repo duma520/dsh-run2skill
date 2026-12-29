@@ -438,6 +438,24 @@ const BatchManifestBaselineV2Schema = z.object({
   runtimeCatalogDigest: sha256Hex,
   complete: z.boolean(),
   ownershipCandidates: z.array(OwnershipCatalogCandidateV2Schema).max(1024).optional(),
+  // Present only on a batch that was reopened by the silent-consolidation
+  // channel: the baseline above was re-captured after all Sessions went idle,
+  // and this keeps what the original (possibly incomplete) capture said.
+  retroactive: z.object({
+    reason: z.literal('SILENT_CONSOLIDATION'),
+    originalObservedAt: isoDateTime,
+    originalComplete: z.boolean(),
+    refreshedAt: isoDateTime,
+    // What the re-claim overwrote in `detector.calls` (capped at one call):
+    // the latest failure is kept here so a retry never erases the record of
+    // why the batch needed attention in the first place.
+    priorFailures: z.array(z.object({
+      callId: z.string().regex(/^call_[a-f0-9]{64}$/).optional(),
+      outcome: z.enum(['RESERVED', 'SUCCEEDED', 'FAILED', 'ABORTED', 'TIMED_OUT', 'OUTCOME_UNKNOWN']).optional(),
+      failureCode: z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/).optional(),
+      recordedAt: isoDateTime,
+    }).strict()).max(8).optional(),
+  }).strict().optional(),
 }).strict()
 
 const BatchManifestEndObservationV2Schema = z.discriminatedUnion('state', [

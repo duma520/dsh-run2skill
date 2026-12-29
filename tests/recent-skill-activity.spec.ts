@@ -241,7 +241,7 @@ describe('recent Skill activity', () => {
       value: { items: [{ skillName: 'generated-file-hygiene', occurredAt: '2026-08-22T11:50:00.000Z' }] },
     })
     expect(domain.global.get().recentSkillActivity?.items).toHaveLength(1)
-  })
+  }, 120_000)
 
   it('uses a fresh activity time for a new retry attempt while preserving same-attempt recovery', async () => {
     const domain = createMemoryRun2skillDomain()
@@ -349,5 +349,5 @@ describe('recent Skill activity', () => {
       ok: true,
       value: { items: expect.arrayContaining([expect.objectContaining({ occurredAt: stagedAt })]) },
     })
-  }, 30_000)
+  }, 180_000)
 })

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { BatchDetectorWorker, type BatchDetectorClient } from '../src/application/detection/index.js'
+import { BatchDetectorWorker, type BatchDetectorClient, type DetectorCommitFailure, type InvalidDetectorOutputDiagnosis } from '../src/application/detection/index.js'
 import { createMemoryRun2skillV2Domain } from './support/memory-run2skill-v2-domain.js'
 import { createMinimalV2Fixtures } from './support/v2-fixtures.js'
 import { canonicalJson } from '../src/domain/learn/identity.js'
@@ -14,6 +14,8 @@ import {
   deriveTurnObservationIdV2,
   selectBoundedEvidenceRefsV2,
 } from '../src/domain/v2/index.js'
+
+type TableName = 'turn_observations' | 'session_batches' | 'experience_intents' | 'proposal_lineages' | 'legacy_items'
 
 async function seedFrozenBatch() {
   const domain = createMemoryRun2skillV2Domain()
@@ -80,7 +82,14 @@ describe('v2 Batch Detector worker', () => {
       }] }
     } } }).runOnce()
     expect(domain.experienceIntents.size).toBe(0)
-    expect(domain.sessionBatches.get(fixtures.sessionBatch.batchId)!.state).toBe('NEEDS_ATTENTION')
+    // Behaviour change (v1.23.0). This used to assert NEEDS_ATTENTION, which is
+    // the case contradicting its own sibling right below: both windows carry no
+    // User text of their own, and only this one has a carry-restored Turn. That
+    // single restored Turn flipped the citability test and parked the batch for
+    // the User to inspect something they cannot act on. What the test still
+    // pins down — `other`'s shared empty digest never reaches the model — is
+    // asserted inside `detect` above and unchanged.
+    expect(domain.sessionBatches.get(fixtures.sessionBatch.batchId)!.state).toBe('COMMITTED_NONE')
   })
 
   it('re-reads pending evidence from earlier turns and binds it together with current feedback', async () => {
@@ -134,6 +143,28 @@ describe('v2 Batch Detector worker', () => {
     expect(await worker.runOnce()).toBe('IDLE')
     expect(model.calls).toBe(0)
     expect(domain.sessionBatches.get(fixtures.sessionBatch.batchId)?.state).toBe('FROZEN')
+  })
+
+  it('parks a frozen batch as ROUTE_UNAVAILABLE when its provider has no registered adapter', async () => {
+    const { domain, fixtures } = await seedFrozenBatch()
+    let detectCalls = 0
+    const worker = new BatchDetectorWorker(domain, {
+      client: {
+        isRouteAvailable: () => false,
+        detect: async () => { detectCalls += 1; return { result: 'NONE' } },
+      },
+    })
+
+    expect(await worker.runOnce()).toBe('PROCESSED')
+    expect(detectCalls).toBe(0)
+    expect(domain.sessionBatches.get(fixtures.sessionBatch.batchId)).toMatchObject({
+      state: 'NEEDS_ATTENTION',
+      routeSnapshot: { provider: 'unavailable', model: 'unavailable', failureCode: 'ROUTE_UNAVAILABLE' },
+      detector: { result: 'NEEDS_ATTENTION', failureCode: 'ROUTE_UNAVAILABLE', calls: [], intentIds: [] },
+    })
+    const cursor = domain.global.get().sessions[fixtures.sessionBatch.sessionLifecycleKey]!
+    expect(cursor.activeBatchId).toBeUndefined()
+    expect(cursor.detectedThroughTurnEndSeq).toBe(fixtures.sessionBatch.lastTurnEndSeq)
   })
 
   it('does not claim a frozen batch while clear-all owns the purge fence', async () => {
@@ -293,6 +324,409 @@ describe('v2 Batch Detector worker', () => {
     expect(domain.sessionBatches.get(fixtures.sessionBatch.batchId)).toMatchObject({
       state: 'NEEDS_ATTENTION', detector: { failureCode: 'INVALID_DETECTOR_OUTPUT' },
     })
+  })
+
+  it('names the failing branch and shows the model text when the answer is rejected', async () => {
+    // The stored batch only keeps an output digest, so every historical
+    // INVALID_DETECTOR_OUTPUT looked identical whether the model returned the
+    // wrong shape or cited evidence it may not cite. Both branches must be
+    // distinguishable from the diagnostic alone.
+    const { domain, fixtures } = await seedFrozenBatch()
+    const diagnoses: InvalidDetectorOutputDiagnosis[] = []
+    const shaped = client({ result: 'READY', intents: [{ persistenceScope: 'PROJECT', applicabilitySummary: '', keySteps: [] }] })
+    await new BatchDetectorWorker(domain, {
+      client: shaped,
+      onInvalidOutput: diagnosis => diagnoses.push(diagnosis),
+    }).runOnce()
+
+    expect(diagnoses).toHaveLength(1)
+    expect(diagnoses[0]).toMatchObject({ branch: 'SHAPE', batchId: fixtures.sessionBatch.batchId })
+    expect(diagnoses[0]?.detail).toMatch(/intents|applicabilitySummary|keySteps/u)
+    // The excerpt has to be usable in a log line: bounded and free of newlines.
+    expect(diagnoses[0]?.excerpt.length).toBeLessThanOrEqual(400)
+    expect(diagnoses[0]?.excerpt).not.toMatch(/\n/u)
+
+    const unbound: InvalidDetectorOutputDiagnosis[] = []
+    const second = await seedFrozenBatch()
+    const citing = client({
+      result: 'READY',
+      intents: [{
+        persistenceScope: 'PROJECT',
+        experienceType: 'WORKFLOW',
+        applicabilitySummary: '制作网页小游戏时使用这套流程。',
+        keySteps: ['先分析需求'],
+        prohibitions: [],
+        evidenceDigests: ['f'.repeat(64)],
+        completeness: { status: 'COMPLETE', blockers: [] },
+      }],
+    })
+    await new BatchDetectorWorker(second.domain, {
+      client: citing,
+      onInvalidOutput: diagnosis => unbound.push(diagnosis),
+    }).runOnce()
+
+    expect(unbound).toHaveLength(1)
+    expect(unbound[0]).toMatchObject({ branch: 'EVIDENCE' })
+    // Naming the offending digest is the whole point: "something was refused"
+    // would leave the next reader exactly where the stored batch did.
+    expect(unbound[0]?.detail).toContain('ffffffffffff')
+  })
+
+  it('still rejects the batch when the diagnostic observer throws', async () => {
+    // Observation must never change the outcome: a broken observer would
+    // otherwise turn a rejected batch into a thrown one and stall the pipeline.
+    const { domain, fixtures } = await seedFrozenBatch()
+    const worker = new BatchDetectorWorker(domain, {
+      client: client({ result: 'READY', intents: [] }),
+      onInvalidOutput: () => { throw new Error('observer exploded') },
+    })
+
+    await expect(worker.runOnce()).resolves.toBe('PROCESSED')
+    expect(domain.sessionBatches.get(fixtures.sessionBatch.batchId)).toMatchObject({
+      state: 'NEEDS_ATTENTION', detector: { failureCode: 'INVALID_DETECTOR_OUTPUT' },
+    })
+  })
+
+  it('spends an exhausted carry item instead of failing the batch', async () => {
+    // The model is told an item with 0 batches left must become an Intent or be
+    // dropped. Before this, handing it back threw, and the throw parked the batch
+    // in NEEDS_ATTENTION - a terminal state - while the expired item stayed on the
+    // cursor. The next batch failed identically, so the Session could never
+    // produce anything again. "Not learned" is a real outcome; "stuck forever" is
+    // a defect.
+    const { domain, fixtures } = await seedFrozenBatch()
+    const lifecycleKey = fixtures.sessionBatch.sessionLifecycleKey
+    const digest = fixtures.turnObservation.evidenceDigest
+    const signature = 'a'.repeat(64)
+    await domain.global.set({
+      ...domain.global.get(),
+      sessions: {
+        ...domain.global.get().sessions,
+        [lifecycleKey]: {
+          ...domain.global.get().sessions[lifecycleKey]!,
+          openExperienceCarry: [{
+            summary: 'an item that has waited its two extra batches',
+            behaviorSignatureDraft: signature,
+            evidenceDigests: [digest],
+            remainingBatches: 0,
+          }],
+        },
+      },
+    })
+    const worker = new BatchDetectorWorker(domain, {
+      client: client({ result: 'DEFER', carry: [{ summary: 'same item', behaviorSignatureDraft: signature, evidenceDigests: [digest] }] }),
+    })
+
+    await expect(worker.runOnce()).resolves.toBe('PROCESSED')
+
+    const stored = domain.sessionBatches.get(fixtures.sessionBatch.batchId)
+    // Nothing left to carry, so this is honestly a NONE batch - not a failure.
+    expect(stored).toMatchObject({ state: 'COMMITTED_NONE', detector: { result: 'NONE', carry: [] } })
+  })
+
+  it('counts down a carry item that still has batches left', async () => {
+    // The drop-only-when-exhausted rule must not shorten a live item's life.
+    const { domain, fixtures } = await seedFrozenBatch()
+    const lifecycleKey = fixtures.sessionBatch.sessionLifecycleKey
+    const digest = fixtures.turnObservation.evidenceDigest
+    const signature = 'b'.repeat(64)
+    await domain.global.set({
+      ...domain.global.get(),
+      sessions: {
+        ...domain.global.get().sessions,
+        [lifecycleKey]: {
+          ...domain.global.get().sessions[lifecycleKey]!,
+          openExperienceCarry: [{
+            summary: 'still maturing',
+            behaviorSignatureDraft: signature,
+            evidenceDigests: [digest],
+            remainingBatches: 2,
+          }],
+        },
+      },
+    })
+    await new BatchDetectorWorker(domain, {
+      client: client({ result: 'DEFER', carry: [{ summary: 'still maturing', behaviorSignatureDraft: signature, evidenceDigests: [digest] }] }),
+    }).runOnce()
+
+    expect(domain.sessionBatches.get(fixtures.sessionBatch.batchId)).toMatchObject({
+      state: 'COMMITTED_DEFER',
+      detector: { result: 'DEFER', carry: [{ remainingBatches: 1 }] },
+    })
+  })
+
+  it('asks the provider again when it drops the stream', async () => {
+    // MODEL_STREAM_FAILED says nothing about the Turn being read, and
+    // NEEDS_ATTENTION is terminal, so before this retry one dropped connection
+    // destroyed a batch whose complete pre-Turn baseline can never be rebuilt.
+    const { domain, fixtures } = await seedFrozenBatch()
+    let calls = 0
+    const flaky = {
+      get calls() { return calls },
+      detect: async () => {
+        calls += 1
+        if (calls === 1) throw Object.assign(new Error('stream died'), { code: 'MODEL_STREAM_FAILED' })
+        return { result: 'NONE' as const }
+      },
+    }
+    const sleeps: number[] = []
+    const worker = new BatchDetectorWorker(domain, {
+      client: flaky,
+      retrySleep: async (attempt) => { sleeps.push(attempt) },
+    })
+
+    await worker.runOnce()
+
+    expect(calls).toBe(2)
+    expect(sleeps).toEqual([1])
+    // The retry has to land the real answer, not just re-run the failure.
+    expect(domain.sessionBatches.get(fixtures.sessionBatch.batchId)).toMatchObject({
+      state: 'COMMITTED_NONE', detector: { result: 'NONE' },
+    })
+  })
+
+  it('does not retry a failure the same input would reproduce', async () => {
+    // An over-long answer is a property of the Turn, not of the connection:
+    // asking again costs a full model call and returns the same thing.
+    const { domain, fixtures } = await seedFrozenBatch()
+    let calls = 0
+    const tooLong = {
+      get calls() { return calls },
+      detect: async () => {
+        calls += 1
+        throw Object.assign(new Error('truncated'), { code: 'MODEL_OUTPUT_TRUNCATED' })
+      },
+    }
+    const sleeps: number[] = []
+    await new BatchDetectorWorker(domain, {
+      client: tooLong,
+      retrySleep: async (attempt) => { sleeps.push(attempt) },
+    }).runOnce()
+
+    expect(calls).toBe(1)
+    expect(sleeps).toEqual([])
+    expect(domain.sessionBatches.get(fixtures.sessionBatch.batchId)).toMatchObject({
+      state: 'NEEDS_ATTENTION', detector: { failureCode: 'MODEL_OUTPUT_TRUNCATED' },
+    })
+  })
+
+  it('gives up after one retry instead of hammering the provider', async () => {
+    // A provider that is genuinely down must not turn this batch into an
+    // infinite loop: the detector slot is serial, so a retry storm would stall
+    // every other Session's batch behind it.
+    const { domain, fixtures } = await seedFrozenBatch()
+    let calls = 0
+    const down = {
+      get calls() { return calls },
+      detect: async () => {
+        calls += 1
+        throw Object.assign(new Error('timeout'), { code: 'MODEL_TIMEOUT' })
+      },
+    }
+    const sleeps: number[] = []
+    await new BatchDetectorWorker(domain, {
+      client: down,
+      retrySleep: async (attempt) => { sleeps.push(attempt) },
+    }).runOnce()
+
+    expect(calls).toBe(2)
+    expect(sleeps).toEqual([1])
+    expect(domain.sessionBatches.get(fixtures.sessionBatch.batchId)).toMatchObject({
+      state: 'NEEDS_ATTENTION', detector: { failureCode: 'MODEL_TIMEOUT' },
+    })
+  })
+
+  it('names why a detector result could not be written back', async () => {
+    // DETECTOR_COMMIT_FAILED is the catch-all around writing a detector answer
+    // back. Two live occurrences stored only that code, so "the batch moved
+    // under us" and "the store rejected the write" were indistinguishable and
+    // neither could be acted on. The cause has to reach the observer.
+    const { domain, fixtures } = await seedFrozenBatch()
+    const failures: DetectorCommitFailure[] = []
+    // table() is overloaded per table name; this probe needs the union form.
+    const table = domain.table as (name: TableName) => ReturnType<typeof domain.table>
+    const refusing = {
+      ...domain,
+      table: (name: TableName) => {
+        const real = table(name)
+        if (name !== 'experience_intents') return real
+        return { ...real, put: async (): Promise<void> => { throw new Error('storage refused the intent write') } }
+      },
+    }
+    const worker = new BatchDetectorWorker(refusing as unknown as typeof domain, {
+      client: client({
+        result: 'READY',
+        intents: [{
+          persistenceScope: 'PROJECT',
+          experienceType: 'WORKFLOW',
+          applicabilitySummary: '制作网页小游戏时使用这套流程。',
+          keySteps: ['先分析需求'],
+          prohibitions: [],
+          evidenceDigests: [fixtures.turnObservation.evidenceDigest],
+          completeness: { status: 'COMPLETE', blockers: [] },
+        }],
+      }),
+      onCommitFailed: diagnosis => failures.push(diagnosis),
+    })
+
+    await expect(worker.runOnce()).resolves.toBe('PROCESSED')
+
+    expect(failures).toHaveLength(1)
+    expect(failures[0]).toMatchObject({ attempt: 'OUTPUT' })
+    // The message is the only thing that separates a lost race from a broken
+    // store, so it must survive verbatim.
+    expect(failures[0]?.detail).toContain('storage refused the intent write')
+  })
+
+  it('keeps the batch outcome when the commit-failure observer throws', async () => {
+    // Same rule as the invalid-output observer: observation must never change
+    // which branch is taken, because the batch is already claimed.
+    const { domain, fixtures } = await seedFrozenBatch()
+    // table() is overloaded per table name; this probe needs the union form.
+    const table = domain.table as (name: TableName) => ReturnType<typeof domain.table>
+    const refusing = {
+      ...domain,
+      table: (name: TableName) => {
+        const real = table(name)
+        if (name !== 'experience_intents') return real
+        return { ...real, put: async (): Promise<void> => { throw new Error('nope') } }
+      },
+    }
+    const worker = new BatchDetectorWorker(refusing as unknown as typeof domain, {
+      client: client({
+        result: 'READY',
+        intents: [{
+          persistenceScope: 'PROJECT',
+          experienceType: 'WORKFLOW',
+          applicabilitySummary: 'x',
+          keySteps: ['y'],
+          prohibitions: [],
+          evidenceDigests: [fixtures.turnObservation.evidenceDigest],
+          completeness: { status: 'COMPLETE', blockers: [] },
+        }],
+      }),
+      onCommitFailed: () => { throw new Error('observer exploded') },
+    })
+
+    await expect(worker.runOnce()).resolves.toBe('PROCESSED')
+    expect(domain.sessionBatches.get(fixtures.sessionBatch.batchId)).toMatchObject({
+      state: 'NEEDS_ATTENTION', detector: { failureCode: 'DETECTOR_COMMIT_FAILED' },
+    })
+  })
+
+  it('does not treat carry-restored Turns as this window when deciding citability', async () => {
+    // The real shape behind 35 INVALID_DETECTOR_OUTPUT batches. A window of
+    // tool-only Turns (COMPLETE outcome, no User text of its own) sits after a
+    // Turn that did carry User words. That older Turn is restored from carry so
+    // the model can finish the thread it started, which made
+    // `observations.some(directUserEvidence.length > 0)` true for a window that
+    // has no citable Turn of its own. The model answered READY, cited only the
+    // restored digest - the only evidence it was shown - and was rejected as if
+    // it had misbehaved. It is "nothing to learn in this window", so the batch
+    // must commit NONE instead of parking in NEEDS_ATTENTION forever.
+    const { domain, fixtures } = await seedFrozenBatch()
+    const original = fixtures.turnObservation
+    const emptyEvidence: readonly never[] = []
+    const emptyDigest = sha256Utf8(canonicalJson(emptyEvidence))
+
+    // The older Turn: real User words, lower seq, restored via carry.
+    const earlier = (() => {
+      const facts = { ...original, turnEndSeq: 3, turn: 1 }
+      return TurnObservationV2Schema.parse({
+        ...facts,
+        observationId: deriveTurnObservationIdV2(facts),
+        contentDigest: deriveTurnObservationContentDigestV2(facts),
+      })
+    })()
+    // Two Turns in this window: COMPLETE but with no User text at all.
+    const windowFacts = (turnEndSeq: number, turn: number) => ({
+      ...original,
+      turnEndSeq,
+      turn,
+      directUserEvidence: emptyEvidence,
+      evidenceDigest: emptyDigest,
+      completeness: 'COMPLETE' as const,
+    })
+    const first = windowFacts(8, 2)
+    const second = windowFacts(9, 3)
+    const windowObservations = [first, second].map(facts => TurnObservationV2Schema.parse({
+      ...facts,
+      observationId: deriveTurnObservationIdV2(facts),
+      contentDigest: deriveTurnObservationContentDigestV2(facts),
+    }))
+    for (const item of [earlier, ...windowObservations]) {
+      await domain.table('turn_observations').put(item.observationId, item)
+    }
+    const manifest = windowObservations.map(item => ({
+      observationId: item.observationId,
+      turnStartSeq: item.turnStartSeq,
+      turnEndSeq: item.turnEndSeq,
+      evidenceDigest: item.evidenceDigest,
+      completeness: item.completeness,
+    }))
+    const widenedFacts = {
+      sessionLifecycleKey: fixtures.sessionBatch.sessionLifecycleKey,
+      firstTurnEndSeq: 8,
+      lastTurnEndSeq: 9,
+      detectorPolicyVersion: fixtures.sessionBatch.detectorPolicyVersion,
+    }
+    // A wider window is a different batch: the id derives from first/last
+    // Turn, so the seeded single-Turn batch has to go and the cursor has to
+    // follow the new active batch.
+    await domain.table('session_batches').delete(fixtures.sessionBatch.batchId)
+    const widenedBatchId = deriveSessionBatchIdV2(widenedFacts)
+    await domain.table('session_batches').put(widenedBatchId, SessionBatchV2Schema.parse({
+      ...fixtures.sessionBatch,
+      ...widenedFacts,
+      batchId: widenedBatchId,
+      observationManifest: manifest,
+      observationManifestDigest: sha256Utf8(canonicalJson(manifest)),
+    }))
+    const seeded = domain.global.get().sessions[fixtures.sessionBatch.sessionLifecycleKey]!
+    await domain.global.set({
+      ...domain.global.get(),
+      sessions: {
+        ...domain.global.get().sessions,
+        [fixtures.sessionBatch.sessionLifecycleKey]: { ...seeded, activeBatchId: widenedBatchId },
+      },
+    })
+    // Carry pointing at the older Turn's evidence is what pulls it back in.
+    const carry = {
+      summary: '用户正在形成一个可复用流程，但当前结果尚未完成。',
+      behaviorSignatureDraft: 'a'.repeat(64),
+      evidenceDigests: [earlier.evidenceDigest],
+      remainingBatches: 1 as const,
+    }
+    const cursor = domain.global.get().sessions[fixtures.sessionBatch.sessionLifecycleKey]!
+    await domain.global.set({
+      ...domain.global.get(),
+      sessions: {
+        ...domain.global.get().sessions,
+        [fixtures.sessionBatch.sessionLifecycleKey]: { ...cursor, openExperienceCarry: [carry] },
+      },
+    })
+    const model = client({ result: 'READY', intents: [] })
+    let restoredSeen = false
+    let restoredFlagged = false
+    let windowFlagged = false
+    const worker = new BatchDetectorWorker(domain, { client: {
+      detect: async input => {
+        restoredSeen = input.observations.some(item => item.observationId === earlier.observationId)
+        restoredFlagged = input.observations.find(item => item.observationId === earlier.observationId)?.restoredFromCarry === true
+        windowFlagged = input.observations.some(item => item.observationId !== earlier.observationId && item.restoredFromCarry === true)
+        return model.detect()
+      },
+    } })
+
+    await worker.runOnce()
+
+    // The precondition matters: without the restored Turn on the wire the test
+    // would pass for the wrong reason.
+    expect(restoredSeen).toBe(true)
+    // The model must be able to tell carry-restored context from this window.
+    expect(restoredFlagged).toBe(true)
+    expect(windowFlagged).toBe(false)
+    expect(domain.sessionBatches.get(widenedBatchId)!.state).toBe('COMMITTED_NONE')
   })
 
   it('records NONE instead of asking for attention when no Turn in the batch has citable User words', async () => {

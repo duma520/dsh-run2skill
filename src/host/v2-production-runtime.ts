@@ -31,6 +31,8 @@ import { deriveSessionCwdDigest, deriveSessionLifecycleKey } from '../domain/obs
 import { classifySessionRoot } from '../adapters/dsh-session/observation.js'
 import type { DshContextFileSystemTarget } from '../adapters/dsh-filesystem/context-filesystem.js'
 import { stockDesktopSkillReads } from '../adapters/dsh-filesystem/stock-desktop-skill-reads.js'
+import type { DetectorCommitFailure, InvalidDetectorOutputDiagnosis } from '../application/detection/index.js'
+import type { SilentConsolidationProgress } from '../application/consolidation/silent-consolidation.js'
 
 export interface V2ProductionHostSession<TView extends object> {
   readonly header: DshSessionHeader
@@ -55,6 +57,12 @@ export interface DshV2ProductionRuntimeOptions<TView extends object> {
   readonly resolveSession: (sessionLifecycleKey: string) => V2ProductionHostSession<TView> | undefined
   readonly resolveSessionByView: (view: TView) => V2ProductionHostSession<TView> | undefined
   readonly automaticLearning?: () => boolean
+  /**
+   * Receives detector answers rejected as INVALID_DETECTOR_OUTPUT, with the
+   * failing branch and a bounded excerpt of the model text. Observation only.
+   */
+  readonly onInvalidDetectorOutput?: (diagnosis: InvalidDetectorOutputDiagnosis) => void
+  readonly onDetectorCommitFailure?: (diagnosis: DetectorCommitFailure) => void
   readonly onSkillMutation?: (target: DshContextFileSystemTarget, version: string) => void
   readonly refreshView?: (view: TView) => TView
   readonly now?: () => number
@@ -128,6 +136,21 @@ export class DshV2ProductionRuntime<TView extends object> implements RecoveryRun
       },
       runtimeCatalog: catalog,
       ...(options.now === undefined ? {} : { now: options.now }),
+      // Baseline capture has six failure branches that all return the identical
+      // "complete: false" record, so a stuck baseline is invisible in the stored
+      // batch. Surface the exact branch through the plugin health notices instead
+      // of waiting for someone to re-read the adapter.
+      reportUnavailable: (reason, sessionLifecycleKey, detail) => {
+        try {
+          options.notices.record({
+            healthCode: reason,
+            sessionId: sessionLifecycleKey,
+            ...(detail === undefined ? {} : { detail }),
+          })
+        } catch {
+          // A notice must never break capture.
+        }
+      },
     })
     const activity = new DshSessionActivityAdapter({
       persistence: options.persistence,
@@ -157,8 +180,24 @@ export class DshV2ProductionRuntime<TView extends object> implements RecoveryRun
       ownership,
       catalog,
       permitBatchDetection: batch => options.automaticLearning?.() !== false
-        || batch.triggerReasons.includes('EXPLICIT'),
-      onError: () => options.notices.record({ healthCode: 'V2_PIPELINE_FAILED', sessionId: 'global' }),
+        || batch.triggerReasons.includes('EXPLICIT')
+        // A reopened batch is an explicit, user-initiated retry: it must be
+        // claimable even while automatic learning is switched off.
+        || batch.batchManifestBaseline.retroactive !== undefined,
+      ...(options.onInvalidDetectorOutput === undefined
+        ? {}
+        : { onInvalidDetectorOutput: options.onInvalidDetectorOutput }),
+      ...(options.onDetectorCommitFailure === undefined
+        ? {}
+        : { onDetectorCommitFailure: options.onDetectorCommitFailure }),
+      // Carry the failure text. A bare health code cannot distinguish a budget
+      // overrun from a schema rejection from a drain-limit stall, and one of
+      // them stops the timer silently for the rest of the process lifetime.
+      onError: (error: unknown) => options.notices.record({
+        healthCode: 'V2_PIPELINE_FAILED',
+        sessionId: 'global',
+        detail: error instanceof Error ? error.message : String(error),
+      }),
       ...(options.now === undefined ? {} : { now: options.now }),
     })
     this.scanner = new DshV2GapScanner(
@@ -266,6 +305,14 @@ export class DshV2ProductionRuntime<TView extends object> implements RecoveryRun
     const receipt = await this.pipeline.requestSynthesis(sessionLifecycleKey)
     if (receipt.disposition === 'QUEUED') this.pipeline.wake()
     return receipt
+  }
+
+  silentConsolidationStatus(): SilentConsolidationProgress {
+    return this.pipeline.consolidationStatus()
+  }
+
+  startSilentConsolidation(): SilentConsolidationProgress {
+    return this.pipeline.startSilentConsolidation()
   }
 
   learningStatusSession(sessionLifecycleKey: string) {

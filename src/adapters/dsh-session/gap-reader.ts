@@ -88,6 +88,65 @@ export class DshSessionGapReader {
     }
   }
 
+  /**
+   * Answers "does this Historical Session ever change its working directory?"
+   * without paying for the events themselves.
+   *
+   * `readFrom` clones every event it hands back, because callers own the
+   * result. Recovery needs one boolean, and a single 18 MB log on this machine
+   * holds 18k events whose clone costs 2.6s of the 5.9s read — 44% spent to
+   * decide something that is then discarded. This scan therefore runs on the
+   * raw handle payload and never leaves the method.
+   */
+  async changesWorkingDirectory(
+    sessionId: string,
+    signal?: AbortSignal,
+  ): Promise<boolean | undefined> {
+    if (!('open' in this.persistence)) {
+      try {
+        const legacy = await this.persistence.readFrom(sessionId, 0, signal)
+        if (
+          isRecord(legacy)
+          && validHeader(legacy['meta'])
+          && legacy.meta.id === sessionId
+          && validEvents(legacy['events'])
+        ) {
+          return legacy.events.some(event => event.type === 'working-directory/change')
+        }
+      } catch {
+        // An unreadable log is "unknown", not "never changed".
+      }
+      return undefined
+    }
+    let handle: DshSessionReadHandlePort | undefined
+    try {
+      handle = await this.persistence.open(
+        sessionId,
+        'read',
+        signal === undefined ? undefined : { signal },
+      )
+      const read = await handle.read(
+        0,
+        undefined,
+        signal === undefined ? undefined : { signal },
+      )
+      if (
+        !validHeader(handle.header)
+        || handle.header.id !== sessionId
+        || !isRecord(read)
+        || (read['eventState'] !== 'detached' && read['eventState'] !== 'shared-frozen')
+        || !validEvents(read['events'])
+      ) return undefined
+      return read['events'].some(event => event.type === 'working-directory/change')
+    } catch {
+      return undefined
+    } finally {
+      if (handle !== undefined) {
+        try { await handle.close() } catch { /* the answer is already known */ }
+      }
+    }
+  }
+
   async readFrom(
     sessionId: string,
     fromSeq: number,
@@ -180,5 +239,10 @@ export class DshSessionPersistenceAdapter implements SessionPersistencePort {
     const result = await this.#reader.readFrom(sessionId, fromSeq, signal)
     if (result.status === 'UNAVAILABLE') throw new Error(result.healthCode)
     return { meta: result.header, events: result.events }
+  }
+
+  /** Pass-through that avoids cloning; undefined means "could not read". */
+  async changesWorkingDirectory(sessionId: string, signal?: AbortSignal): Promise<boolean | undefined> {
+    return await this.#reader.changesWorkingDirectory(sessionId, signal)
   }
 }

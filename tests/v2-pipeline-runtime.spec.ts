@@ -16,7 +16,7 @@ describe('v2 pipeline runtime', () => {
     const generation = stage('generation')
     const batch: V2PipelineBatchScheduler = {
       start: async () => { order.push('batch:start') },
-      prepareSessionWindow: async () => undefined,
+      prepareSessionWindow: async () => false,
       observe: async () => undefined,
       wake: () => undefined,
       settle: async () => undefined,
@@ -50,7 +50,7 @@ describe('v2 pipeline runtime', () => {
     }
     const batch: V2PipelineBatchScheduler = {
       start: async () => { starts += 1 },
-      prepareSessionWindow: async () => undefined,
+      prepareSessionWindow: async () => false,
       observe: async () => undefined,
       wake: () => undefined,
       settle: async () => undefined,
@@ -73,7 +73,7 @@ describe('v2 pipeline runtime', () => {
     const dispose = vi.fn(async () => undefined)
     const batch: V2PipelineBatchScheduler = {
       start: async () => undefined,
-      prepareSessionWindow: async () => undefined,
+      prepareSessionWindow: async () => false,
       observe: async () => undefined,
       wake: () => undefined,
       settle: async () => undefined,
@@ -95,7 +95,7 @@ describe('v2 pipeline runtime', () => {
     const afterStageTransition = vi.fn(async () => undefined)
     const batch: V2PipelineBatchScheduler = {
       start: async () => undefined,
-      prepareSessionWindow: async () => undefined,
+      prepareSessionWindow: async () => false,
       observe: async () => undefined,
       afterStageTransition,
       wake: () => undefined,
@@ -122,7 +122,7 @@ describe('v2 pipeline runtime', () => {
     const disposeBatch = vi.fn(async () => undefined)
     const batch: V2PipelineBatchScheduler = {
       start: async () => undefined,
-      prepareSessionWindow: async () => undefined,
+      prepareSessionWindow: async () => false,
       observe: async () => undefined,
       wake: () => undefined,
       settle: async () => undefined,
@@ -158,5 +158,46 @@ describe('v2 pipeline runtime', () => {
     await starting
     await disposing
     expect(runOnceCalls).toBe(1)
+  })
+
+  it('carries the failure text of a stage error instead of only a health code', async () => {
+    // A bare V2_PIPELINE_FAILED cannot tell a budget overrun from a schema
+    // rejection from a drain-limit stall, and a drain-limit stall stops the
+    // timer for the rest of the process lifetime. The message is the only
+    // thing that distinguishes them after the fact.
+    const failures: unknown[] = []
+    // start() drains once, so the stage has to stay quiet until the run that
+    // is actually being observed. Otherwise the throw lands in start().
+    let armed = false
+    const exploding: V2PipelineStageWorker = {
+      recover: async () => undefined,
+      runOnce: async () => {
+        if (!armed) return 'IDLE'
+        throw new Error('Run2Skill v2 pipeline drain limit reached')
+      },
+    }
+    const batch: V2PipelineBatchScheduler = {
+      start: async () => undefined,
+      prepareSessionWindow: async () => false,
+      observe: async () => undefined,
+      wake: () => undefined,
+      settle: async () => undefined,
+      dispose: async () => undefined,
+    }
+    const runtime = new Run2skillV2PipelineRuntime({
+      batchScheduler: batch,
+      stages: [exploding],
+      recoveryOrder: [],
+      onError: (error: unknown) => { failures.push(error) },
+    })
+
+    await runtime.start()
+    armed = true
+    runtime.wake()
+    // settle() surfaces the stage failure; production swallows it at the wake
+    // call site, where the only remaining trace is the notice.
+    await runtime.settle().catch(() => undefined)
+
+    expect(failures.some(error => error instanceof Error && error.message === 'Run2Skill v2 pipeline drain limit reached')).toBe(true)
   })
 })

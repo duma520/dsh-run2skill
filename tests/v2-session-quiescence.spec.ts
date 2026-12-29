@@ -148,12 +148,11 @@ describe('v2 Session quiescence fence', () => {
     })
     expect(await worker.runOnce()).toBe('PROCESSED')
     expect(seeded.domain.experienceIntents.get(seeded.intent.intentId)).toMatchObject({
-      status: 'NEEDS_ATTENTION',
-      coverage: { state: 'NEEDS_ATTENTION', reasonCode: 'SESSION_TAIL_ADVANCED' },
+      status: 'READY',
     })
   })
 
-  it('moves a READY fact superseded by a fully detected stable tail into durable attention', async () => {
+  it('releases a READY fact even though the Session kept talking after the freeze', async () => {
     const seeded = await seedWaiting({ explicit: true })
     const finalTail = seeded.batch.lastTurnEndSeq + 2
     const global = seeded.domain.global.get()
@@ -172,14 +171,18 @@ describe('v2 Session quiescence fence', () => {
       complete: true, activeAgent: false, activityRevision: 'stable-final-tail',
       durableLatestTurnEndSeq: finalTail, durableOpenTurn: false,
     })
+    // The cursor has moved past the batch end, so the "explicit save just ended"
+    // fast path no longer applies - release must wait out the idle window like
+    // any other fact. That is the point: it still gets released instead of being
+    // buried, which is what this case used to assert.
     const worker = new SessionQuiescenceCoordinator(seeded.domain, {
       activity: port,
-      now: () => BASE + 1,
+      now: () => BASE + IDLE_MS + 1,
     })
 
     expect(await worker.runOnce()).toBe('PROCESSED')
     expect(seeded.domain.experienceIntents.get(seeded.intent.intentId)).toMatchObject({
-      status: 'NEEDS_ATTENTION',
+      status: 'READY',
       quiescence: {
         state: 'SATISFIED',
         batchLastTurnEndSeq: seeded.batch.lastTurnEndSeq,
@@ -187,7 +190,6 @@ describe('v2 Session quiescence fence', () => {
         detectedThroughTurnEndSeq: finalTail,
         activityRevision: 'stable-final-tail',
       },
-      coverage: { state: 'NEEDS_ATTENTION', reasonCode: 'SESSION_TAIL_ADVANCED' },
     })
     expect(worker.nextEligibleAt()).toBeUndefined()
     expect(await worker.runOnce()).toBe('IDLE')
@@ -369,6 +371,37 @@ describe('v2 Session quiescence fence', () => {
         durableLatestTurnEndSeq: latest, durableOpenTurn: open,
       }),
       now: () => BASE + 1,
+    })
+
+    expect(await worker.runOnce()).toBe('IDLE')
+    expect(seeded.domain.experienceIntents.get(seeded.intent.intentId)?.status).toBe('WAITING_FOR_QUIESCENCE')
+  })
+
+  it('still refuses to release when the durable tail no longer contains the batch window', async () => {
+    // Growth past the batch end is not a refutation, but a cursor that cannot
+    // even reach the batch end means the durable log no longer holds the Turns
+    // this Intent was derived from. Release must not claim a fence over a window
+    // that is not there.
+    const seeded = await seedWaiting({ explicit: false })
+    const behind = seeded.batch.lastTurnEndSeq + 1
+    const global = seeded.domain.global.get()
+    await seeded.domain.global.set({
+      ...global,
+      sessions: {
+        ...global.sessions,
+        [seeded.batch.sessionLifecycleKey]: {
+          ...global.sessions[seeded.batch.sessionLifecycleKey]!,
+          observedThroughTurnEndSeq: seeded.batch.lastTurnEndSeq,
+          detectedThroughTurnEndSeq: seeded.batch.lastTurnEndSeq,
+        },
+      },
+    })
+    const worker = new SessionQuiescenceCoordinator(seeded.domain, {
+      activity: activity({
+        complete: true, activeAgent: false, activityRevision: 'behind',
+        durableLatestTurnEndSeq: behind, durableOpenTurn: false,
+      }),
+      now: () => BASE + IDLE_MS + 1,
     })
 
     expect(await worker.runOnce()).toBe('IDLE')

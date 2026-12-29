@@ -27,6 +27,26 @@ describe('RuntimeNotices', () => {
     expect(JSON.stringify(notices.list())).not.toContain('synthetic')
   })
 
+  it('keeps the failure text while still aggregating by health code alone', () => {
+    // A budget overrun, a schema rejection and a drain-limit stall all report
+    // the same health code. Without the detail surviving aggregation, the log
+    // cannot tell them apart after the fact.
+    const notices = new RuntimeNotices({ now: () => 1_000 })
+    notices.record({ healthCode: 'V2_PIPELINE_FAILED', sessionId: 'global', detail: 'first failure' })
+    notices.record({ healthCode: 'V2_PIPELINE_FAILED', sessionId: 'global', detail: 'second failure' })
+
+    const [notice] = notices.list()
+    expect(notice?.count).toBe(2)
+    expect(notice?.detail).toBe('second failure')
+  })
+
+  it('does not let the detail split one notice into two', () => {
+    const notices = new RuntimeNotices({ now: () => 1_000 })
+    notices.record({ healthCode: 'V2_PIPELINE_FAILED', sessionId: 'global', detail: 'a' })
+    notices.record({ healthCode: 'V2_PIPELINE_FAILED', sessionId: 'global', detail: 'b' })
+
+    expect(notices.list()).toHaveLength(1)
+  })
   it('clears all unsaved notices for a signal after its WorkItem is durable', () => {
     const notices = new RuntimeNotices()
     notices.recordUnsaved({ healthCode: 'WORK_ITEM_WRITE_FAILED', sessionId: 'session-1', turnEndSeq: 13 })

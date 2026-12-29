@@ -187,4 +187,56 @@ describe('DshV2RouteSnapshotAdapter fallback routes', () => {
     routes = [{ provider: 'second', model: 'two' }]
     expect((await adapter.capture('sl_session', [incomplete()])).provider).toBe('second')
   })
+
+  it('skips an observed route whose provider is no longer registered and freezes the configured route', async () => {
+    const port: DshLlmPort = {
+      resolveModelInfo: async () => ({ context: { contextWindow: 32_000 } }),
+      stream: async function * () { yield* [] },
+      listProviders: () => [{ id: 'workbuddy' }],
+    }
+    const adapter = new DshV2RouteSnapshotAdapter(port, {
+      fallbackRoutes: () => [{ provider: 'workbuddy', model: 'deepseek-v4.1-flash' }],
+    })
+
+    const snapshot = await adapter.capture('sl_session', [observation(10, 'doubao', 'seed-2')])
+
+    expect(snapshot).toMatchObject({ provider: 'workbuddy', model: 'deepseek-v4.1-flash' })
+    expect(snapshot.policyVersion).toBe(`${V2_ROUTE_BUDGET_POLICY_VERSION}${V2_ROUTE_FALLBACK_POLICY_SUFFIX}`)
+  })
+
+  it('skips configured routes whose provider is unregistered and fails closed when none remain', async () => {
+    const port: DshLlmPort = {
+      resolveModelInfo: async () => ({ context: { contextWindow: 32_000 } }),
+      stream: async function * () { yield* [] },
+      listProviders: () => [{ id: 'workbuddy' }],
+    }
+    const mixed = new DshV2RouteSnapshotAdapter(port, {
+      fallbackRoutes: () => [
+        { provider: 'doubao', model: 'seed-2' },
+        { provider: 'workbuddy', model: 'deepseek-v4.1-flash' },
+      ],
+    })
+    await expect(mixed.capture('sl_session', [incomplete()])).resolves.toMatchObject({ provider: 'workbuddy' })
+
+    const dead = new DshV2RouteSnapshotAdapter(port, {
+      fallbackRoutes: () => [{ provider: 'doubao', model: 'seed-2' }],
+    })
+    await expect(dead.capture('sl_session', [incomplete()])).rejects.toThrow('ROUTE_OBSERVATION_UNAVAILABLE')
+  })
+
+  it('keeps the observed route when the provider registry cannot be listed', async () => {
+    const port: DshLlmPort = {
+      resolveModelInfo: async () => ({ context: { contextWindow: 32_000 } }),
+      stream: async function * () { yield* [] },
+      listProviders: () => { throw new Error('registry closed') },
+    }
+    const adapter = new DshV2RouteSnapshotAdapter(port, {
+      fallbackRoutes: () => [{ provider: 'workbuddy', model: 'deepseek-v4.1-flash' }],
+    })
+
+    await expect(adapter.capture('sl_session', [observation(10, 'doubao', 'seed-2')])).resolves.toMatchObject({
+      provider: 'doubao',
+      policyVersion: V2_ROUTE_BUDGET_POLICY_VERSION,
+    })
+  })
 })

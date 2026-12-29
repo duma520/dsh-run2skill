@@ -21,6 +21,7 @@ export const RUN2SKILL_QUERY_ENDPOINTS = [
   'detection-routes/get',
   'learning/status',
   'learning/issues/list',
+  'consolidation/status',
   'purge/preview',
   'purge/status',
 ] as const
@@ -35,6 +36,7 @@ export const RUN2SKILL_COMMAND_ENDPOINTS = [
   'learning/request',
   'learning/issues/retry',
   'learning/issues/dismiss',
+  'consolidation/start',
   'detection-routes/set',
   'purge/confirm',
   'purge/retry',

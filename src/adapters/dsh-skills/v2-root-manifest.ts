@@ -15,6 +15,7 @@ import {
   type DshContextFileSystemTarget,
 } from '../dsh-filesystem/context-filesystem.js'
 import type { StockSkillRuntimeConfiguration } from './stock-root-contract.js'
+import { mapWithConcurrency } from '../bounded-concurrency.js'
 
 const EMPTY_DIGEST = sha256Utf8(canonicalJson([]))
 const ROOT_MANIFEST_POLICY_VERSION = 'effective-filesystem-root-set-v1'
@@ -23,14 +24,59 @@ const DEFAULT_ROOT_MANIFEST_POLICY = Object.freeze({
   maxRootEntries: 16_384,
   maxCandidateFiles: 4_096,
   maxTotalBytes: 128 * 1024 * 1024,
-  maxDurationMs: 5_000,
+  maxDurationMs: 20_000,
+  maxCatalogDurationMs: 180_000,
+  readConcurrency: 16,
 })
 
+/**
+ * Ceilings are judgement thresholds, not performance targets: a pass that needs
+ * 500 ms still finishes in 500 ms, because nothing waits for the ceiling. They
+ * exist to stop a runaway scan, so the only question they answer is "did this
+ * pass finish, or did it hang?".
+ *
+ * Measured on this machine (2026-12-01, v1.29.1, after listing was made
+ * concurrent): the user-dsh root pass finished at **5007 ms against a 5000 ms
+ * ceiling** - seven milliseconds over, work complete, baseline thrown away - and
+ * the runtime catalog finished at 60528 ms and 80274 ms against 60000 ms. Those
+ * are not hangs; they are the real cost of ~1300 IPC round trips through the
+ * host filesystem port (147 entries x ~9 calls each). Reading the same 147
+ * SKILL.md files straight off local disk takes 35 ms, so the gap is the IPC
+ * layer, not the filesystem.
+ *
+ * Hence the ceilings now sit above the observed worst case instead of just
+ * below it. Raising a ceiling cannot make a fast pass slow; it only stops
+ * discarding passes that already did the work.
+ */
 interface RootManifestPolicy {
   readonly maxRootEntries: number
   readonly maxCandidateFiles: number
   readonly maxTotalBytes: number
   readonly maxDurationMs: number
+  /**
+   * Wall-clock ceiling for the runtime catalog probe, kept separate from
+   * `maxDurationMs` on purpose.
+   *
+   * The catalog reads and re-reads every installed Skill (145 on this machine) to
+   * prove the snapshot is stable, so it costs an order of magnitude more than a
+   * root pass. Sharing one deadline meant the two root passes spent the budget
+   * first and the catalog was then rejected by `withBudgetDeadline`, which
+   * surfaced as `root manifest budget exceeded: deadline` and froze the baseline
+   * right after the root manifest itself had started to succeed.
+   */
+  readonly maxCatalogDurationMs: number
+  /**
+   * How many root entries are read at once while building the manifest.
+   *
+   * Reading them one by one was the reason no baseline ever completed: a real
+   * `~/.dsh/skills` tree holds ~145 Skills and one full pass took 9.8 s on this
+   * machine, while `maxDurationMs` is 5 s **shared between two passes and the
+   * runtime catalog probe**. Every capture therefore blew the deadline, threw
+   * the (then message-less) budget error, and stored `complete: false` forever.
+   * The work is almost pure file I/O, so overlapping it is the fix rather than
+   * raising the deadline: 145 tiny reads concurrently finish far below budget.
+   */
+  readonly readConcurrency: number
 }
 
 interface EffectiveRoot {
@@ -58,16 +104,46 @@ interface ScannedRoot {
   readonly entries: readonly RootEntry[]
 }
 
-class RootManifestBudgetError extends Error {}
+/**
+ * Budget exhaustion used to be a bare `Error`, so `BASELINE_THREW` logged
+ * `detail: ""` — a capture failed and nothing said why. There are eight distinct
+ * throw sites (root-entry count, candidate count, total bytes, wall clock, the
+ * Promise.race deadline, path escape, aborted read, non-directory root) and they
+ * are not the same problem at all: a count overflow means the skill tree is
+ * genuinely huge, a wall-clock overflow means we ran out of milliseconds, and a
+ * path escape means the root moved under us. Name the one that fired.
+ */
+class RootManifestBudgetError extends Error {
+  constructor(readonly limit: string) {
+    super(`root manifest budget exceeded: ${limit}`)
+    this.name = 'RootManifestBudgetError'
+  }
+}
 
 class RootManifestBudget {
   readonly #deadline: number
+  readonly #startedAt: number
+  readonly #limitMs: number
   #rootEntries = 0
   #candidateFiles = 0
   #totalBytes = 0
 
-  constructor(private readonly policy: RootManifestPolicy) {
-    this.#deadline = Date.now() + policy.maxDurationMs
+  constructor(private readonly policy: RootManifestPolicy, durationMs: number = policy.maxDurationMs) {
+    this.#startedAt = Date.now()
+    this.#limitMs = durationMs
+    this.#deadline = this.#startedAt + durationMs
+  }
+
+  /**
+   * How long this budget has been open, and the ceiling it was given.
+   *
+   * A bare "runtime catalog deadline" cannot say whether the stage missed by 50 ms
+   * or by five minutes, and those two need opposite fixes (shave the pass vs. raise
+   * the ceiling). Both numbers go into the thrown message for the same reason the
+   * stage name did.
+   */
+  timing(): string {
+    return `${Date.now() - this.#startedAt}ms of ${this.#limitMs}ms`
   }
 
   remainingMs(): number {
@@ -79,26 +155,31 @@ class RootManifestBudget {
     return this.policy.maxTotalBytes
   }
 
+  /** Per-entry read parallelism; see `RootManifestPolicy.readConcurrency`. */
+  get readConcurrency(): number {
+    return this.policy.readConcurrency
+  }
+
   observeRootEntry(): void {
     this.assertTime()
     this.#rootEntries += 1
-    if (this.#rootEntries > this.policy.maxRootEntries) throw new RootManifestBudgetError()
+    if (this.#rootEntries > this.policy.maxRootEntries) throw new RootManifestBudgetError('root entries')
   }
 
   observeCandidate(): void {
     this.assertTime()
     this.#candidateFiles += 1
-    if (this.#candidateFiles > this.policy.maxCandidateFiles) throw new RootManifestBudgetError()
+    if (this.#candidateFiles > this.policy.maxCandidateFiles) throw new RootManifestBudgetError('candidate files')
   }
 
   observeBytes(bytes: number): void {
     this.assertTime()
     this.#totalBytes += bytes
-    if (this.#totalBytes > this.policy.maxTotalBytes) throw new RootManifestBudgetError()
+    if (this.#totalBytes > this.policy.maxTotalBytes) throw new RootManifestBudgetError('total bytes')
   }
 
   assertTime(): void {
-    if (Date.now() > this.#deadline) throw new RootManifestBudgetError()
+    if (Date.now() > this.#deadline) throw new RootManifestBudgetError('wall clock')
   }
 }
 
@@ -135,9 +216,31 @@ export interface DshV2RootManifestAdapterOptions {
   readonly currentEnvironment?: () => Readonly<Record<string, string | undefined>>
   readonly homeDirectory?: () => string
   readonly now?: () => number
+  /**
+   * Why a capture came back unavailable. Every failure branch below returns the
+   * same shape (`complete: false` plus the empty placeholder digests), so the
+   * stored batch alone can never say which check failed — and the Host used to
+   * lose the answer entirely because the catch swallowed it. This callback is
+   * observation only: it never changes what capture returns.
+   */
+  readonly reportUnavailable?: (
+    reason: BaselineUnavailableReason,
+    sessionLifecycleKey: string,
+    detail?: string,
+  ) => void
   /** @internal Allows deterministic boundary tests; Host wiring uses the frozen default policy. */
   readonly internalPolicy?: Partial<RootManifestPolicy>
 }
+
+/** One fixed slug per failure branch, so log greps stay stable. */
+export type BaselineUnavailableReason =
+  | 'BASELINE_SESSION_UNAVAILABLE'
+  | 'BASELINE_FILESYSTEM_UNAVAILABLE'
+  | 'BASELINE_ROOT_MANIFEST_UNAVAILABLE'
+  | 'BASELINE_ROOT_MANIFEST_UNSTABLE'
+  | 'BASELINE_RUNTIME_INCOMPLETE'
+  | 'BASELINE_RUNTIME_DIGEST_INVALID'
+  | 'BASELINE_THREW'
 
 function absent(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error
@@ -228,13 +331,23 @@ function withinRoot(root: string, candidate: string): boolean {
   return path === '' || (!path.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) && path !== '..' && !isAbsolute(path))
 }
 
-async function withBudgetDeadline<T>(operation: Promise<T>, budget: RootManifestBudget): Promise<T> {
+async function withBudgetDeadline<T>(
+  operation: Promise<T>,
+  budget: RootManifestBudget,
+  // Names the stage in the thrown message. Without it both the root passes and the
+  // catalog probe reported a bare "deadline", which is exactly the ambiguity that
+  // sent the last two rounds of debugging after the wrong stage.
+  stage: string = 'root manifest',
+): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
     return await Promise.race([
       operation,
       new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new RootManifestBudgetError()), budget.remainingMs())
+        timer = setTimeout(
+          () => reject(new RootManifestBudgetError(`${stage} deadline after ${budget.timing()}`)),
+          budget.remainingMs(),
+        )
       }),
     ])
   } finally {
@@ -254,11 +367,11 @@ async function readCandidate(
     if (absent(error)) return undefined
     throw error
   }
-  if (!withinRoot(resolvedRoot, target)) throw new RootManifestBudgetError()
+  if (!withinRoot(resolvedRoot, target)) throw new RootManifestBudgetError('path escape')
   budget.observeCandidate()
   const hash = createHash('sha256')
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(new RootManifestBudgetError()), budget.remainingMs())
+  const timer = setTimeout(() => controller.abort(new RootManifestBudgetError('read deadline')), budget.remainingMs())
   try {
     for await (const chunk of createReadStream(target, { signal: controller.signal })) {
       const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
@@ -267,7 +380,7 @@ async function readCandidate(
     }
     return hash.digest('hex')
   } catch (error) {
-    if (controller.signal.aborted) throw new RootManifestBudgetError()
+    if (controller.signal.aborted) throw new RootManifestBudgetError('read aborted')
     if (absent(error)) return undefined
     throw error
   } finally {
@@ -290,7 +403,7 @@ async function scanRoot(root: EffectiveRoot, budget: RootManifestBudget): Promis
     throw error
   }
   const rootInfo = await withBudgetDeadline(stat(resolvedRoot), budget)
-  if (!rootInfo.isDirectory()) throw new RootManifestBudgetError()
+  if (!rootInfo.isDirectory()) throw new RootManifestBudgetError('root not a directory')
   let directory
   try {
     directory = await withBudgetDeadline(opendir(root.path), budget)
@@ -299,38 +412,49 @@ async function scanRoot(root: EffectiveRoot, budget: RootManifestBudget): Promis
     throw error
   }
   const result: RootEntry[] = []
+  const listed: { name: string, isDirectory: boolean, isFile: boolean, isSymbolicLink: boolean }[] = []
   try {
     while (true) {
       const entry = await withBudgetDeadline(directory.read(), budget)
       if (entry === null) break
-      budget.observeRootEntry()
-      if (root.skipSystem === true && entry.name === '.system') continue
-      const path = join(root.path, entry.name)
-      let kind: 'directory' | 'file' | undefined
-      if (entry.isDirectory()) kind = 'directory'
-      else if (entry.isFile()) kind = 'file'
-      else if (entry.isSymbolicLink()) {
-        try {
-          const target = await withBudgetDeadline(stat(path), budget)
-          if (target.isDirectory()) kind = 'directory'
-          else if (target.isFile()) kind = 'file'
-        } catch (error) {
-          if (!absent(error)) throw error
-        }
-      }
-      const layout = kind === 'directory' ? 'BUNDLE' : kind === 'file' && entry.name.endsWith('.md') ? 'FLAT' : undefined
-      if (layout === undefined) continue
-      const contentDigest = await readCandidate(
-        layout === 'BUNDLE' ? join(path, 'SKILL.md') : path,
-        resolvedRoot,
-        budget,
-      )
-      if (contentDigest === undefined) continue
-      result.push({ source: root.source, rank: root.rank, rootIdentityDigest, name: entry.name, layout, contentDigest })
+      listed.push({ name: entry.name, isDirectory: entry.isDirectory(), isFile: entry.isFile(), isSymbolicLink: entry.isSymbolicLink() })
     }
   } finally {
     await withBudgetDeadline(directory.close(), budget).catch(() => undefined)
   }
+  // Same reason as `scanContextRoot`: reading entries one at a time made a single
+  // pass cost ~9.8 s against a 5 s budget shared by two passes, so no baseline
+  // could ever complete. Listing first and then overlapping the per-entry reads
+  // keeps the observations identical while finishing far inside the deadline.
+  const scanned = await mapWithConcurrency(listed, budget.readConcurrency, async (entry) => {
+    budget.observeRootEntry()
+    if (root.skipSystem === true && entry.name === '.system') return undefined
+    const path = join(root.path, entry.name)
+    let kind: 'directory' | 'file' | undefined
+    if (entry.isDirectory) kind = 'directory'
+    else if (entry.isFile) kind = 'file'
+    else if (entry.isSymbolicLink) {
+      try {
+        const target = await withBudgetDeadline(stat(path), budget)
+        if (target.isDirectory()) kind = 'directory'
+        else if (target.isFile()) kind = 'file'
+      } catch (error) {
+        if (!absent(error)) throw error
+      }
+    }
+    const layout: 'BUNDLE' | 'FLAT' | undefined = kind === 'directory'
+      ? 'BUNDLE'
+      : kind === 'file' && entry.name.endsWith('.md') ? 'FLAT' : undefined
+    if (layout === undefined) return undefined
+    const contentDigest = await readCandidate(
+      layout === 'BUNDLE' ? join(path, 'SKILL.md') : path,
+      resolvedRoot,
+      budget,
+    )
+    if (contentDigest === undefined) return undefined
+    return { source: root.source, rank: root.rank, rootIdentityDigest, name: entry.name, layout, contentDigest }
+  })
+  for (const entry of scanned) if (entry !== undefined) result.push(entry)
   budget.assertTime()
   result.sort((left, right) => left.name.localeCompare(right.name) || left.layout.localeCompare(right.layout))
   return {
@@ -352,7 +476,11 @@ async function scanContextRoot(
   root: EffectiveRoot,
   budget: RootManifestBudget,
 ): Promise<ScannedRoot> {
-  const declaredTarget = await withBudgetDeadline(filesystem.resolve(root.path), budget)
+  // Every deadline inside this root names the root. A bare "root manifest deadline"
+  // cannot say whether the 147-Skill user root or the one-Skill asar root stalled,
+  // and that ambiguity is what made the previous rounds inspect the wrong root.
+  const stage = `root manifest ${root.source}`
+  const declaredTarget = await withBudgetDeadline(filesystem.resolve(root.path), budget, stage)
   if (declaredTarget.targetKey.length === 0) throw new DshContextFileSystemObservationError('Invalid context filesystem root')
   const targetDigest = contextTargetDigest(declaredTarget)
   const rootIdentityDigest = sha256Utf8(canonicalJson({
@@ -361,7 +489,7 @@ async function scanContextRoot(
     rank: root.rank,
     targetIdentityDigest: targetDigest,
   }))
-  const directory = await withBudgetDeadline(listStableContextDirectory(filesystem, root.path), budget)
+  const directory = await withBudgetDeadline(listStableContextDirectory(filesystem, root.path), budget, stage)
   if (directory === undefined) {
     return { source: root.source, rank: root.rank, rootIdentityDigest, state: 'ABSENT', entries: [] }
   }
@@ -369,28 +497,52 @@ async function scanContextRoot(
     throw new DshContextFileSystemObservationError('Context filesystem root identity changed')
   }
   const result: RootEntry[] = []
-  for (const entry of directory.entries) {
+  // One entry at a time was the whole problem: 145 Skills, 9.8 s per pass, and the
+  // 5 s budget is shared by two passes plus the runtime catalog probe, so every
+  // capture timed out. Overlap the per-entry work instead - it is almost pure I/O.
+  const read = await mapWithConcurrency(directory.entries, budget.readConcurrency, async (entry) => {
     budget.observeRootEntry()
-    if (root.skipSystem === true && entry.name === '.system') continue
+    if (root.skipSystem === true && entry.name === '.system') return undefined
     const path = join(root.path, entry.name)
-    const lexical = await withBudgetDeadline(filesystem.lstat(path), budget)
+    const lexical = await withBudgetDeadline(filesystem.lstat(path), budget, stage)
     if (lexical === undefined) throw new DshContextFileSystemObservationError('Context filesystem root entry disappeared')
-    if (lexical.type === 'symlink') throw new DshContextFileSystemObservationError('Context filesystem root entry is a link')
-    const layout = lexical.type === 'directory'
+    // A skill root may legitimately contain links, and `scanRoot` follows them,
+    // so the context scanner must agree or the two disagree on the same tree. A
+    // single dangling link (a link whose target was deleted) used to throw here
+    // and make every baseline capture fail with no way to tell why. Follow the
+    // link instead and skip it when the target is gone; a link that resolves
+    // outside the observed root is still rejected by readStableContextFile's
+    // containment check below, so following cannot read outside the root.
+    let effective = lexical
+    if (lexical.type === 'symlink') {
+      // Check containment on the link's own resolved target before following it:
+      // a link that points outside the observed root must still fail closed, and
+      // doing it here keeps that guarantee independent of what the entry happens
+      // to contain.
+      const followed = await withBudgetDeadline(filesystem.resolve(path), budget, stage)
+      if (!filesystem.contains(directory.target, followed)) {
+        throw new DshContextFileSystemObservationError('Context filesystem root entry escapes its root')
+      }
+      const stat = await withBudgetDeadline(filesystem.stat(followed), budget, stage)
+      if (stat === undefined) return undefined
+      effective = stat
+    }
+    const layout = effective.type === 'directory'
       ? 'BUNDLE' as const
-      : lexical.type === 'file' && entry.name.endsWith('.md') ? 'FLAT' as const : undefined
-    if (layout === undefined) continue
+      : effective.type === 'file' && entry.name.endsWith('.md') ? 'FLAT' as const : undefined
+    if (layout === undefined) return undefined
     const candidate = await withBudgetDeadline(readStableContextFile(
       filesystem,
       layout === 'BUNDLE' ? join(path, 'SKILL.md') : path,
       { maxBytes: budget.maxReadBytes(), containWithin: directory.target },
-    ), budget)
-    if (candidate === undefined) continue
+    ), budget, stage)
+    if (candidate === undefined) return undefined
     budget.observeCandidate()
     budget.observeBytes(candidate.bytes.byteLength)
     const contentDigest = createHash('sha256').update(candidate.bytes).digest('hex')
-    result.push({ source: root.source, rank: root.rank, rootIdentityDigest, name: entry.name, layout, contentDigest })
-  }
+    return { source: root.source, rank: root.rank, rootIdentityDigest, name: entry.name, layout, contentDigest }
+  })
+  for (const entry of read) if (entry !== undefined) result.push(entry)
   budget.assertTime()
   result.sort((left, right) => left.name.localeCompare(right.name) || left.layout.localeCompare(right.layout))
   return {
@@ -428,41 +580,92 @@ export class DshV2RootManifestAdapter {
     }
   }
 
+  /**
+   * The effective ceilings, for tests that need to assert *what* they are.
+   *
+   * The values are otherwise private, and a test cannot meaningfully check "the
+   * default budget fits this machine" by reading a constant that someone could
+   * drift away from what the adapter actually uses. Exposing the resolved policy
+   * makes the assertion describe the same object the scan uses.
+   */
+  debugPolicy(): Readonly<RootManifestPolicy> {
+    return { ...this.#policy }
+  }
+
   async capture(sessionLifecycleKey: string): Promise<SessionBatchV2['batchManifestBaseline']> {
     const observedAt = new Date(this.#now()).toISOString()
     const unavailable = { observedAt, rootManifestDigest: EMPTY_DIGEST, runtimeCatalogDigest: EMPTY_DIGEST, complete: false }
+    const report = (reason: BaselineUnavailableReason, detail?: string): typeof unavailable => {
+      try {
+        this.options.reportUnavailable?.(reason, sessionLifecycleKey, detail)
+      } catch {
+        // Observation must never turn a recoverable baseline failure into a throw.
+      }
+      return unavailable
+    }
     try {
       const budget = new RootManifestBudget(this.#policy)
       const session = this.options.resolveSession(sessionLifecycleKey)
-      if (session === undefined) return unavailable
+      if (session === undefined) return report('BASELINE_SESSION_UNAVAILABLE')
       const filesystem = session.configuration.usesContextFileSystem === true
         ? parseDshContextFileSystem(session.filesystem)
         : undefined
-      if (session.configuration.usesContextFileSystem === true && filesystem === undefined) return unavailable
+      if (session.configuration.usesContextFileSystem === true && filesystem === undefined) {
+        return report('BASELINE_FILESYSTEM_UNAVAILABLE')
+      }
       const first = await this.#rootManifest(session.cwd, session.configuration, budget, filesystem)
+      // The catalog probe gets its own budget: it re-reads every installed Skill, so
+      // charging it to the root-manifest ceiling guaranteed the deadline. Both are
+      // still bounded, just bounded independently.
+      const catalogBudget = new RootManifestBudget(this.#policy, this.#policy.maxCatalogDurationMs)
       let runtime: Awaited<ReturnType<DshV2RuntimeCatalogManifestPort['observeRuntimeCatalog']>>
       let ownershipCandidates: SessionBatchV2['batchManifestBaseline']['ownershipCandidates']
       if (this.options.runtimeCatalog.observeOwnershipCatalog === undefined) {
         runtime = await withBudgetDeadline(
           this.options.runtimeCatalog.observeRuntimeCatalog(sessionLifecycleKey),
-          budget,
+          catalogBudget,
+          'runtime catalog',
         )
       } else {
         const detailed = await withBudgetDeadline(
           this.options.runtimeCatalog.observeOwnershipCatalog(sessionLifecycleKey),
-          budget,
+          catalogBudget,
+          'runtime catalog',
         )
         runtime = detailed
         ownershipCandidates = [...detailed.candidates]
       }
-      const second = await this.#rootManifest(session.cwd, session.configuration, budget, filesystem)
+      const second = await this.#rootManifest(
+        session.cwd,
+        session.configuration,
+        // A fresh budget, not a shared one: the catalog probe now sits between the
+        // two passes, so a shared deadline would already be spent by the time the
+        // second pass starts and every capture would fail on the comparison pass.
+        new RootManifestBudget(this.#policy),
+        filesystem,
+      )
       if (
         first === undefined
         || second === undefined
         || first !== second
         || !runtime.complete
         || !validDigest(runtime.runtimeCatalogDigest)
-      ) return { ...unavailable, runtimeCatalogDigest: validDigest(runtime.runtimeCatalogDigest) ? runtime.runtimeCatalogDigest : EMPTY_DIGEST }
+      ) {
+        // Name the exact check, in the order capture fails them. "Unstable" and
+        // "unavailable" are different problems: the first means the skill tree
+        // moved between the two scans, the second means we never got a digest.
+        const reason: BaselineUnavailableReason = first === undefined || second === undefined
+          ? 'BASELINE_ROOT_MANIFEST_UNAVAILABLE'
+          : first !== second
+            ? 'BASELINE_ROOT_MANIFEST_UNSTABLE'
+            : !runtime.complete
+              ? 'BASELINE_RUNTIME_INCOMPLETE'
+              : 'BASELINE_RUNTIME_DIGEST_INVALID'
+        return {
+          ...report(reason),
+          runtimeCatalogDigest: validDigest(runtime.runtimeCatalogDigest) ? runtime.runtimeCatalogDigest : EMPTY_DIGEST,
+        }
+      }
       return {
         observedAt,
         rootManifestDigest: first,
@@ -470,8 +673,12 @@ export class DshV2RootManifestAdapter {
         complete: true,
         ...(ownershipCandidates === undefined ? {} : { ownershipCandidates }),
       }
-    } catch {
-      return unavailable
+    } catch (error) {
+      // Without the message a thrown capture is undiagnosable: the code says a
+      // throw happened, never what threw. Truncated so one long stack cannot
+      // bloat the log, and reduced to a single line so log greps stay usable.
+      const detail = (error instanceof Error ? error.message : String(error)).split('\n')[0]?.slice(0, 300)
+      return report('BASELINE_THREW', detail)
     }
   }
 
@@ -530,10 +737,18 @@ export class DshV2RootManifestAdapter {
     const bundled = configuration.configuredBundledSkillDir
       ?? (configuration.includeDefaultRoots ? this.#initialEnvironment.DSH_BUNDLED_SKILL_DIR : undefined)
     if (bundled !== undefined) roots.push({ path: resolve(bundled), source: 'bundled', rank: 600 })
-    const scans: ScannedRoot[] = []
-    for (const root of roots) scans.push(filesystem === undefined
-      ? await scanRoot(root, budget)
-      : await scanContextRoot(filesystem, root, budget))
+    // The roots are independent reads that only wait on the context filesystem
+    // port, and they share one deadline. Scanning them one after another meant
+    // the six roots could not overlap their round trips, so a slow `user-dsh`
+    // root spent the whole budget alone and threw even though the other five
+    // were done: "root manifest user-dsh deadline after 20476ms of 20000ms".
+    // Overlap them; `mapWithConcurrency` writes results back by index, so the
+    // digest still sees the roots in rank order.
+    const scans = await mapWithConcurrency(roots, budget.readConcurrency, async root => (
+      filesystem === undefined
+        ? await scanRoot(root, budget)
+        : await scanContextRoot(filesystem, root, budget)
+    ))
     return sha256Utf8(canonicalJson({
       policyVersion: filesystem === undefined
         ? ROOT_MANIFEST_POLICY_VERSION
